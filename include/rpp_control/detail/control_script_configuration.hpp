@@ -88,7 +88,8 @@ void BasicControlScript<Concurrent>::prepare_execution(
 
   clear_outputs();
   restore_actuator_commands(previous_commands);
-  configured_ = state_layout().size() != 0 && actuator_layout().size() != 0;
+  // Allocation and output adapters may both be absent.
+  configured_ = state_layout().size() != 0;
 }
 
 template<bool Concurrent>

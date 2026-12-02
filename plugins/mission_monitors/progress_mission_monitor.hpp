@@ -4,6 +4,7 @@
 #include <rpp_plugin_types/rpp_interfaces/MissionMonitor.hpp>
 #include <rpp_schema/rpp_interfaces/MissionMonitorDesc.hpp>
 #include <rpp_interfaces/field_layout.hpp>
+#include <rpp_control/command_fields.hpp>
 
 #include <array>
 #include <cmath>
@@ -61,7 +62,12 @@ public:
           rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
           rpp_interfaces::contract::QUANTITY_LINEAR_POSITION,
           static_cast<std::uint32_t>(dimensions_), frame, child, resource}});
-    reference_ = tracking >= 0.0 ? state_ : rpp_interfaces::FieldLayout{};
+    auto references = state_.fields();
+    for (auto & field : references) {
+      field.name = rpp_control::command_field_name(std::move(field.name));
+    }
+    reference_ = tracking >= 0.0 ? rpp_interfaces::FieldLayout(std::move(references)) :
+      rpp_interfaces::FieldLayout{};
     movement_radius_ = movement;
     allowance_ns_ = static_cast<std::uint64_t>(static_cast<long double>(allowance) * 1e9L);
     tracking_limit_ = tracking;

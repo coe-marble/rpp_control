@@ -78,7 +78,7 @@ public:
     }
     const rpp_control::PlanarPathLayout layout(static_cast<std::size_t>(capacity));
     auto fields = layout.fields(resource, frame, child);
-    rpp_interfaces::FieldLayout references(fields);
+    rpp_interfaces::FieldLayout references(layout.command_fields(resource, frame, child));
     fields.resize(2);
     fields.push_back({resource + ".linearVelocity", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_LINEAR_VELOCITY, 2, child, child, resource});
@@ -86,6 +86,9 @@ public:
         rpp_interfaces::contract::QUANTITY_ANGULAR_VELOCITY, 1, child, child, resource});
     rpp_interfaces::FieldLayout state(fields);
     fields.erase(fields.begin(), fields.begin() + 2);
+    for (auto & field : fields) {
+      field.name = rpp_control::command_field_name(std::move(field.name));
+    }
     rpp_interfaces::FieldLayout commands(std::move(fields));
     outputs_.prepare(3);
     layout_ = layout;

@@ -26,8 +26,8 @@
             "PluginType": "rpp_interfaces::ControlLaw"
         },
         {
-            "Name": "WrenchController2D",
-            "Path": "plugins/controllers/wrench_controller_2d.hpp",
+            "Name": "WrenchSmoother2D",
+            "Path": "plugins/controllers/wrench_smoother_2d.hpp",
             "Type": "file",
             "PluginType": "rpp_interfaces::ControlLaw"
         },
@@ -62,12 +62,6 @@
             "Type": "file"
         },
         {
-            "Name": "PlanarPathReference",
-            "Path": "plugins/reference_generators/planar_path_reference.hpp",
-            "PluginType": "rpp_interfaces::ReferenceGenerator",
-            "Type": "file"
-        },
-        {
             "Name": "PIDPoseController3D",
             "Path": "plugins/controllers/pid_pose_controller_3d.hpp",
             "PluginType": "rpp_interfaces::ControlLaw",
@@ -83,6 +77,11 @@
             "Name": "CascadeController3",
             "Path": "plugins/controllers/cascade_controller_3.hpp",
             "PluginType": "rpp_interfaces::ControlLaw",
+            "Type": "file"
+        },
+        {
+            "Name": "PlanarPathReference",
+            "Path": "plugins/reference_generators/planar_path_reference.hpp",
             "Type": "file"
         }
     ],

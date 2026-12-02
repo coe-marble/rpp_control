@@ -13,12 +13,15 @@ void BasicControlScript<Concurrent>::build_routes(const ComponentStatuses & comp
   control_computed_ = false;
   controllers_.clear();
   allocators_.clear();
+  signal_sinks_.clear();
   reference_generators_.clear();
   rejected_bindings_.clear();
 
   // Preserve known state and actuator fields while their producers are unavailable.
   signal_router_.reset();
-  signal_router_.set_layout(actuator_signal_, previous_actuators);
+  signal_router_.set_layout(actuator_signal_,
+    runtime_.get_subcomponent_statuses(allocator_slot_).empty() ?
+    rpp_interfaces::FieldLayout{} : previous_actuators);
   signal_router_.set_layout(state_signal_, previous_state);
   state_provider_name_.clear();
   state_provider_.reset();
@@ -166,12 +169,6 @@ void BasicControlScript<Concurrent>::build_routes(const ComponentStatuses & comp
     controller.current_reference_route =
       signal_router_.connect_input(reference_signal_, controller.layout.reference());
     controller.enabled_axes.resize(controller.layout.control().size());
-    for (const auto & field : controller.layout.control().fields()) {
-      const auto destination = allocator_by_control.find(field.name);
-      if (destination == allocator_by_control.end() || !allocators_[destination->second].routed) {
-        controller.routed = false;
-      }
-    }
   }
 
   for (auto & allocator : allocators_) {
@@ -195,6 +192,34 @@ void BasicControlScript<Concurrent>::build_routes(const ComponentStatuses & comp
         allocator.command_sources.push_back(controller);
       }
     }
+  }
+  actuator_routes_complete_ = std::all_of(actuator_layout().fields().begin(),
+    actuator_layout().fields().end(), [&](const auto & field) {
+        const auto writer = actuator_writers.find(field.name);
+        return writer != actuator_writers.end() && allocators_[writer->second].routed;
+    });
+  connect_signal_sinks(components);
+}
+
+template<bool Concurrent>
+void BasicControlScript<Concurrent>::connect_signal_sinks(const ComponentStatuses & components)
+{
+  const auto selected = components.find(signal_sink_slot_);
+  if (selected == components.end()) {return;}
+  for (const auto & component : selected->second) {
+    bind_component(signal_sink_slot_, component.name, [&] {
+        if (!context_.is_native_subcomponent(signal_sink_slot_, component.name)) {
+          throw std::invalid_argument("Control worker signal sinks must be native C++ plugins");
+        }
+        const auto plugin =
+        component_instance<rpp_interfaces::SignalSink>(signal_sink_slot_, component.name);
+        SignalSinkBinding binding;
+        binding.name = component.name;
+        binding.instance_id = component.instance_id;
+        binding.input.prepare(signal_router_, {state_signal_, command_signal_, actuator_signal_},
+          rpp_interfaces::FieldLayout(plugin->getDesc().as_struct().fields));
+        signal_sinks_.push_back(std::move(binding));
+    });
   }
 }
 

@@ -5,10 +5,13 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include <rpp_control/planar_path_layout.hpp>
+#include <rpp_interfaces/reference_horizon.hpp>
 #include <rpp_cpp/component_runtime_builder.hpp>
 #include <rpp_plugin_types/rpp_interfaces/ReferenceGenerator.hpp>
 #include <capnp_gen/rpp_interfaces/reference/constants.capnp.h>
@@ -36,10 +39,17 @@ protected:
     ASSERT_EQ(generator_->bind(no_offsets_, 0), rpp_interfaces::contract::CODE_OK);
     ASSERT_TRUE(runtime_.activate().success);
     state_.resize(3);
-    width_ = rpp_interfaces::FieldLayout(generator_->getDesc().as_struct().reference.fields).size();
+    const auto description = generator_->getDesc().as_struct();
+    std::vector<rpp_interfaces::Field> target_fields;
+    for (std::size_t field = 0; field < description.reference.fields.size(); ++field) {
+      if (description.targetMask[field]) {
+        target_fields.push_back(description.reference.fields[field]);
+      }
+    }
+    width_ = rpp_interfaces::FieldLayout(std::move(target_fields)).size();
     mask_.resize(width_);
     for (std::size_t scalar = 0; scalar < mask_.size(); ++scalar) {
-      mask_[scalar] = scalar < 3 || scalar >= layout_.size();
+      mask_[scalar] = true;
     }
   }
 
@@ -153,6 +163,31 @@ TEST_F(PlanarPathReferenceTest, AdvertisesPoseTargetsAndReadOnlyDerivedPathField
   EXPECT_DOUBLE_EQ(reference[2], 1);
 }
 
+TEST_F(PlanarPathReferenceTest, LongGlobalPathUsesCompactTargetsAndKeepsItsOutputWindowBounded)
+{
+  constexpr std::size_t point_count = 65536;
+  rpp::List<double> values(point_count * width_);
+  for (std::size_t point = 0; point < point_count; ++point) {
+    values[point * width_] = static_cast<double>(point);
+  }
+  // This fits the goal budget, but would exceed it if each waypoint repeated
+  // the derived output window. The entire global path must remain available.
+  ASSERT_LE(values.size(), rpp_interfaces::ReferenceHorizon::max_values);
+  ASSERT_GT(point_count * layout_.size(), rpp_interfaces::ReferenceHorizon::max_values);
+  ASSERT_EQ(generator_->setPath(values, mask_), rpp_interfaces::contract::CODE_OK);
+  const auto [reference, status] = generator_->sample(state_, 0);
+  ASSERT_EQ(status, rpp_interfaces::contract::CODE_OK);
+  ASSERT_EQ(reference.size(), layout_.size());
+  EXPECT_DOUBLE_EQ(reference[layout_.count_offset()], layout_.capacity);
+  EXPECT_DOUBLE_EQ(reference[layout_.remaining_distance_offset()], point_count - 1);
+
+  rpp::List<double> oversized((point_count + 1) * width_);
+  EXPECT_EQ(generator_->setPath(oversized, mask_), rpp_interfaces::contract::CODE_INVALID_INPUT);
+  const auto [retained, retained_status] = generator_->sample(state_, 1);
+  ASSERT_EQ(retained_status, rpp_interfaces::contract::CODE_OK);
+  EXPECT_DOUBLE_EQ(retained[layout_.remaining_distance_offset()], point_count - 1);
+}
+
 namespace
 {
 class PathOverridesTest : public PlanarPathReferenceTest
@@ -170,9 +205,9 @@ TEST_F(PathOverridesTest, UpdatingAnInnerReferenceDoesNotRestartTheAcceptedPath)
   state_[0] = 8;
   ASSERT_EQ(std::get<1>(generator_->sample(state_, 0)), rpp_interfaces::contract::CODE_OK);
   auto override = goal({0, 0, 0});
-  override[layout_.size()] = 2.5;
+  override[3] = 2.5;
   for (std::size_t scalar = 0; scalar < mask_.size(); ++scalar) {
-    mask_[scalar] = scalar == layout_.size();
+    mask_[scalar] = scalar == 3;
                                                                                                           }
   ASSERT_EQ(generator_->setPoint(override, mask_), rpp_interfaces::contract::CODE_OK);
   state_[0] = 2;
@@ -195,7 +230,7 @@ TEST_F(PathOverridesTest, RejectsVaryingOverridesBeforeReplacingThePath)
   state_[0] = 8;
   ASSERT_EQ(std::get<1>(generator_->sample(state_, 0)), rpp_interfaces::contract::CODE_OK);
   auto update = goal({0, 0, 0, 20, 0, 0});
-  update[width_ + layout_.size()] = 1.0;
+  update[width_ + 3] = 1.0;
   EXPECT_EQ(generator_->setPath(update, mask_), rpp_interfaces::contract::CODE_INVALID_INPUT);
   const auto [reference, status] = generator_->sample(state_, 1);
   ASSERT_EQ(status, rpp_interfaces::contract::CODE_OK);

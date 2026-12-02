@@ -8,16 +8,19 @@ auto BasicControlScript<Concurrent>::step(std::uint64_t time_ns, std::uint64_t d
 {
   if (!configured_ || !state_source_active()) {
     reset();
+    (void)write_signals(time_ns);
     return {StepStage::Sample, rpp_interfaces::contract::CODE_NOT_READY};
   }
   if (!state_layout().valid_row(state())) {
     reset();
+    (void)write_signals(time_ns);
     return {StepStage::Sample, rpp_interfaces::contract::CODE_INVALID_INPUT};
   }
   if (dt_ns == 0 ||
     (!enabled_axes_.empty() && enabled_axes_.size() != command_layout().size()))
   {
     reset();
+    (void)write_signals(time_ns);
     return {StepStage::Compute, rpp_interfaces::contract::CODE_INVALID_INPUT};
   }
 
@@ -25,6 +28,7 @@ auto BasicControlScript<Concurrent>::step(std::uint64_t time_ns, std::uint64_t d
   const auto reference_status = sample_unchecked(time_ns);
   const auto control_status = compute_unchecked(time_ns, dt_ns);
   const auto mapping_status = command_map_unchecked(dt_ns);
+  const auto sink_status = write_signals_unchecked(time_ns);
 
   if (!control_success(reference_status)) {
     return {StepStage::Sample, reference_status};
@@ -35,8 +39,9 @@ auto BasicControlScript<Concurrent>::step(std::uint64_t time_ns, std::uint64_t d
   if (!control_success(mapping_status)) {
     return {StepStage::Map, mapping_status};
   }
-  return {
-    StepStage::None, merge_status(merge_status(reference_status, control_status), mapping_status)};
+  if (!control_success(sink_status)) {return {StepStage::Write, sink_status};}
+  return {StepStage::None, merge_status(merge_status(reference_status, control_status),
+      merge_status(mapping_status, sink_status))};
 }
 
 template<bool Concurrent>
@@ -274,6 +279,30 @@ std::uint8_t BasicControlScript<Concurrent>::command_map_unchecked(std::uint64_t
 }
 
 template<bool Concurrent>
+std::uint8_t BasicControlScript<Concurrent>::write_signals(std::uint64_t time_ns)
+{
+  if (signal_sinks_.empty()) {return rpp_interfaces::contract::CODE_OK;}
+  if (!configured_) {return rpp_interfaces::contract::CODE_NOT_READY;}
+  return write_signals_unchecked(time_ns);
+}
+
+template<bool Concurrent>
+std::uint8_t BasicControlScript<Concurrent>::write_signals_unchecked(std::uint64_t time_ns)
+{
+  auto status = static_cast<std::uint8_t>(rpp_interfaces::contract::CODE_OK);
+  for (auto & sink : signal_sinks_) {
+    const auto result = context_.template with_active_component<rpp_interfaces::SignalSink>(
+      signal_sink_slot_, sink.name,
+      [&](auto & plugin) {return plugin.write(sink.input.gather(signal_router_), time_ns);},
+      sink.instance_id);
+    sink.status = result.second.value_or(rpp_interfaces::contract::CODE_NOT_READY);
+    // Failed destinations do not prevent independent sinks from receiving data.
+    status = merge_status(status, sink.status);
+  }
+  return status;
+}
+
+template<bool Concurrent>
 void BasicControlScript<Concurrent>::reset()
 {
   clear_outputs();
@@ -312,7 +341,8 @@ void BasicControlScript<Concurrent>::reset_controllers()
 template<bool Concurrent>
 std::uint8_t BasicControlScript<Concurrent>::compute_actuator_commands(std::uint64_t dt_ns)
 {
-  auto status = static_cast<std::uint8_t>(rpp_interfaces::contract::CODE_OK);
+  auto status = static_cast<std::uint8_t>(actuator_routes_complete_ ?
+    rpp_interfaces::contract::CODE_OK : rpp_interfaces::contract::CODE_NOT_READY);
   // Direct commandMap callers may fill commands() without running sample() or compute().
   const bool manual_control = !goals_sampled_ && !control_computed_;
   std::fill(active_actuators_.begin(), active_actuators_.end(), false);

@@ -187,20 +187,6 @@ std::uint8_t BasicControlScript<Concurrent>::stage_goal(
     }
   }
 
-  GeneratorGoal goal;
-  const auto preparation_status = prepare_goal(generator, values, mask, rows, goal);
-  if (!control_success(preparation_status)) {
-    return reject(preparation_status,
-      preparation_status == rpp_interfaces::contract::CODE_BUDGET_EXCEEDED ?
-          "goal allocation failed" : "expanded goal exceeds generator capacity");
-  }
-  if (times_ns) {
-    goal.arrival_times_ns.resize(rows);
-    for (std::size_t row = 0; row < rows; ++row) {
-      goal.arrival_times_ns[row] = (*times_ns)[row];
-    }
-  }
-
   // A failed setter may have changed plugin state. Invalidate only the submitted fields.
   for (std::size_t scalar = 0; scalar < layout.size(); ++scalar) {
     if (mask.empty() || mask[scalar]) {
@@ -208,14 +194,16 @@ std::uint8_t BasicControlScript<Concurrent>::stage_goal(
     }
   }
 
+  // Forward the validated compact targets directly. Derived output windows are
+  // produced by sample(), never repeated in every submitted waypoint.
   // Plugin exceptions are fatal to the caller; only returned statuses are rejections.
   std::uint8_t code;
   if (feature == rpp_interfaces::contract::GENERATOR_SET_POINT) {
-    code = generator.plugin->setPoint(goal.values, goal.mask);
+    code = generator.plugin->setPoint(values, mask);
   } else if (feature == rpp_interfaces::contract::GENERATOR_SET_PATH) {
-    code = generator.plugin->setPath(goal.values, goal.mask);
+    code = generator.plugin->setPath(values, mask);
   } else {
-    code = generator.plugin->setTrajectory(goal.values, goal.arrival_times_ns, goal.mask);
+    code = generator.plugin->setTrajectory(values, *times_ns, mask);
   }
   if (!control_success(code)) {
     return reject(code, "reference generator rejected the goal");
@@ -258,40 +246,4 @@ std::string BasicControlScript<Concurrent>::trajectory_warning() const
   return {};
 }
 
-template<bool Concurrent>
-std::uint8_t BasicControlScript<Concurrent>::prepare_goal(
-  const ReferenceGeneratorBinding & generator,
-  rpp::ListConst<double> values, rpp::ListConst<bool> mask, std::size_t rows,
-  GeneratorGoal & goal) const
-{
-  if (generator.outputs.size() == 0 ||
-    rows > rpp_interfaces::ReferenceHorizon::max_values / generator.outputs.size())
-  {
-    return rpp_interfaces::contract::CODE_INVALID_INPUT;
-  }
-
-  try {
-    goal.values.resize(rows * generator.outputs.size());
-    goal.mask.resize(generator.outputs.size());
-  } catch (const std::bad_alloc &) {
-    return rpp_interfaces::contract::CODE_BUDGET_EXCEEDED;
-  }
-  for (std::size_t scalar = 0; scalar < generator.outputs.size(); ++scalar) {
-    goal.mask[scalar] = false;
-  }
-
-  // Goal rows are waypoint-major, unlike the reference-major sampled horizon.
-  for (std::size_t scalar = 0; scalar < generator.targets.size(); ++scalar) {
-    const auto destination = generator.target_reference_route[scalar];
-    goal.mask[destination] = mask.empty() || mask[scalar];
-    if (!mask.empty() && !mask[scalar]) {
-      continue;
-    }
-    for (std::size_t row = 0; row < rows; ++row) {
-      goal.values[row * generator.outputs.size() + destination] =
-        values[row * generator.targets.size() + scalar];
-    }
-  }
-  return rpp_interfaces::contract::CODE_OK;
-}
 } // namespace rpp_control

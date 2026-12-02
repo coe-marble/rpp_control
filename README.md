@@ -21,6 +21,9 @@ interpolating reference generator, and waterjet allocator. Register the
 `rpp_interfaces` schemas and configured `rpp_control` plugins before launching.
 Use `rpp_workspace`, `script_library`, and `script_name` to select a configuration.
 
+Component lifecycle logs use `ctl_SM`, including nested components and later slot
+operations. Set the startup ROS parameter `slot_manager_logger_name` to change it.
+
 The launch also accepts `namespace`, `use_sim_time`, `control_frequency_hz`
 (default 50), and `state_timeout_sec` (default 1.0). The node's
 `max_control_dt_sec` defaults to twice the control interval. Configure
@@ -148,7 +151,7 @@ alias; no TF conversion is performed. Pose orientations must be unit quaternions
 layouts use x/y and yaw for pose, and x/y plus angular z for twist and wrench.
 The bundled cascade exposes pose and twist goals. Wrench commands require
 matching force/moment goal fields and a controller that consumes them.
-`WrenchController2D` can be configured as a final cascade stage to expose these
+`WrenchSmoother2D` can be configured as a final cascade stage to expose these
 fields, disable unavailable axes, and apply physical wrench rate limits. A zero
 rate disables that axis's rate limit. Expired axes become zero immediately.
 
@@ -412,7 +415,8 @@ to the corresponding controller on the next tick for anti-windup.
 `set_path(generator_name, rows, mask, deadline_ns)`, and
 `set_trajectory(generator_name, rows, times_ns, mask, deadline_ns)` use the
 generator's compact target layout. Waypoints remain flattened in waypoint-major
-order. The script expands them into the generator's reference order before submission.
+order. The script forwards these target rows directly to the generator; derived
+reference outputs are produced only when sampling.
 Goal fields are selected from reference outputs, independently of measured inputs.
 The bundled planar state has six values; its goals also carry three cascade selectors.
 
@@ -428,10 +432,39 @@ remain active and report execution failure while required inputs are unavailable
 Route rebuilding reconnects compatible replacements. It preserves surviving
 actuator rate-limit history, application caps, and disabled control axes.
 
+## Signal sinks
+
+The optional `signal_sink` slot holds `rpp_interfaces::SignalSink` plugins, such
+as native motor drivers. Each sink's `getDesc()` requests the measured-state,
+controller-command, or allocator-command fields it consumes. Binding checks the
+complete field metadata and reports missing, incompatible, or ambiguous fields.
+The sink's declared order determines its input order; a sink may combine fields
+from different producers.
+
+Measured and commanded values have distinct names: `base.linearVelocity` is a
+measurement, while `base.cmdLinearVelocity` is a command. The same convention
+applies to position, orientation, force, moment, and actuator commands such as
+`waterjet.cmdThrust` and `waterjet.cmdNozzle`.
+
+`step()` writes sink inputs after allocation, limits, and applied-control feedback.
+Routes and buffers are prepared before ticks. Writes call native C++ plugins
+directly, without a ROS intermediary or per-tick routing allocations.
+Each sink owns its hardware/transport resources and bounded delivery behavior.
+Remote sinks are rejected by this worker path. A failed write does not suppress
+independent sinks. The ROS status reports write failures as `STAGE_WRITE`.
+
+An empty sink list is valid. An empty allocator list performs no allocation;
+controller commands remain available to sinks, and no actuator values are
+synthesized. A configured allocator becoming inactive keeps its known actuator
+channels safe and reports unavailable routing.
+
+For split-stage execution, call `write_signals(time_ns)` after the numeric stages.
+
 ## Numeric execution
 
 `ControlScript::step(time_ns, dt_ns)` samples generators, computes top-level
-controllers, maps control to actuators, applies limits, and estimates applied control.
+controllers, maps control to actuators, applies limits, estimates applied control,
+and submits the requested values to optional signal sinks.
 It validates the measured state, time step, and axis-mask width once, then calls
 private unchecked stages. Direct `sample()`, `compute()`, and `commandMap()` calls
 validate their own frame inputs. Generated values and component availability

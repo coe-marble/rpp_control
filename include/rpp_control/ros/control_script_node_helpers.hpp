@@ -128,6 +128,8 @@ inline std::uint8_t describe_step_stage(ControlScript::StepStage stage)
       return Status::STAGE_COMPUTE;
     case ControlScript::StepStage::Map:
       return Status::STAGE_MAP;
+    case ControlScript::StepStage::Write:
+      return Status::STAGE_WRITE;
   }
   return Status::STAGE_NONE;
 }

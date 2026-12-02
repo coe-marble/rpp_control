@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rpp_interfaces/field_layout.hpp>
+#include <rpp_control/command_fields.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +43,14 @@ struct PlanarPathLayout
         resource},
       {resource + ".path.remainingDistance", COORDINATE_EUCLIDEAN, QUANTITY_LINEAR_POSITION, 1,
         frame, child, resource}};
+  }
+
+  std::vector<rpp_interfaces::Field> command_fields(
+    const std::string & resource, const std::string & frame, const std::string & child) const
+  {
+    auto result = fields(resource, frame, child);
+    for (auto & field : result) {field.name = command_field_name(std::move(field.name));}
+    return result;
   }
 
   std::size_t positions_offset() const noexcept {return 3;}

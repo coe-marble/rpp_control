@@ -322,15 +322,21 @@ void ControlScriptNode::start_control(bool expose_navigation_interface)
     return;
   }
 
-  RCLCPP_INFO(get_logger(), "Control worker started at %.3f Hz, state timeout %.3f s.",
-    timing::frequency_hz(tick_interval_), timing::seconds(state_timeout_));
+  RCLCPP_INFO(get_logger(),
+    "Control worker started at %.3f Hz, state timeout %.3f s. "
+    "Control is disabled; call %s with data=true to enable.",
+    timing::frequency_hz(tick_interval_), timing::seconds(state_timeout_),
+    enable_service_->get_service_name());
 }
 
 ControlScriptNode::Runtime ControlScriptNode::build_runtime()
 {
   rpp::RppDataManager data_manager(rpp::RPP_HOME, workspace_);
   rpp::ConcurrentComponentRuntimeBuilder builder(data_manager, rpp::ClockOptions{}, true);
-  return builder.build_script({rpp::LibraryScript{script_library_, script_name_}, {}, {}});
+  builder.set_slot_manager_logger_name(helpers::declare_startup_parameter<std::string>(
+    *this, "slot_manager_logger_name", "ctl_SM", "Logger name for component lifecycle messages."));
+  return builder.build_script({
+      rpp::LibraryScript{script_library_, script_name_}, {}, {}, std::string(get_namespace())});
 }
 
 void ControlScriptNode::initialize_routes(
@@ -469,8 +475,9 @@ void ControlScriptNode::queue_control_tick(
 {
   auto & output = bindings.output;
   const auto & time_ns = tick_timing.time_ns;
+  bool signals_dispatched = false;
   output.status = time_ns ?
-    control_tick(script, bindings, input, *time_ns, tick_timing.interval) :
+    control_tick(script, bindings, input, *time_ns, tick_timing.interval, signals_dispatched) :
     helpers::make_status(Status::FAULT, Status::STAGE_NONE,
       rpp_interfaces::contract::CODE_INVALID_INPUT);
   const bool component_failure =
@@ -480,6 +487,14 @@ void ControlScriptNode::queue_control_tick(
       script.reset();
     } else {
       script.clear_outputs();
+    }
+  }
+  if (time_ns && !signals_dispatched) {
+    // Disabled and waiting ticks still submit safe commands. step() already
+    // submits once for both successful and failed numeric execution.
+    const auto sink_status = script.write_signals(*time_ns);
+    if (!control_success(sink_status) && output.status.state != Status::FAULT) {
+      output.status = helpers::make_status(Status::FAULT, Status::STAGE_WRITE, sink_status);
     }
   }
   bindings.running = output.status.state == Status::RUNNING;
@@ -537,13 +552,14 @@ void ControlScriptNode::begin_slot_operation(
     // The executor may block inside lifecycle callbacks. Deliver the stop frame
     // before entering them, and start subsequent slew limiting from that frame.
     script.clear_outputs();
+    const auto stamp = now();
+    if (const auto time_ns = timing::timestamp_ns(stamp)) {(void)script.write_signals(*time_ns);}
     std::shared_ptr<const OutputLayout> published;
     {
       std::lock_guard<std::mutex> lock(mailbox_mutex_);
       published = layout_;
     }
     if (published) {
-      const auto stamp = now();
       for (const auto & route : published->command_routes) {
         Sample sample;
         sample.stamp = stamp;
@@ -556,9 +572,9 @@ void ControlScriptNode::begin_slot_operation(
       }
     }
   }
-  if (operation.kind == SlotOperation::Kind::Switch ||
-    (operation.kind == SlotOperation::Kind::Activate && operation.slot == "controller"))
-  {
+  const bool validate_activation = operation.kind == SlotOperation::Kind::Activate &&
+    (operation.slot == "controller" || operation.slot == "signal_sink");
+  if (operation.kind == SlotOperation::Kind::Switch || validate_activation) {
     auto proposed = operation.switch_request;
     if (operation.kind == SlotOperation::Kind::Activate) {
       proposed.activate = {operation.target};
@@ -750,7 +766,7 @@ void ControlScriptNode::accept_routes(
 
 ControlScriptNode::Status ControlScriptNode::control_tick(
   ControlScript & script, WorkerBindings & bindings, const Inputs & input,
-  std::uint64_t ros_time, Duration dt)
+  std::uint64_t ros_time, Duration dt, bool & signals_dispatched)
 {
   if (!input.enabled) {
     return helpers::make_status(Status::DISABLED);
@@ -776,6 +792,7 @@ ControlScriptNode::Status ControlScriptNode::control_tick(
     return helpers::make_status(Status::FAULT, Status::STAGE_SAMPLE, read_status);
   }
   const auto result = script.step(ros_time, timing::nanoseconds(dt));
+  signals_dispatched = true;
   if (!result.success()) {
     return helpers::make_status(
       Status::FAULT, helpers::describe_step_stage(result.failed_stage), result.status);

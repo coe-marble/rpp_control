@@ -1,0 +1,36 @@
+{
+    "ScriptPath": "include/rpp_control/control_script.hpp",
+    "Language": "cpp",
+    "ScriptLibrary": "rpp_control",
+    "ScriptName": "control_without_allocation",
+    "Spec": {
+        "controller": "List[rpp_interfaces::ControlLaw]",
+        "allocator": "List[rpp_interfaces::ActuationMapper]",
+        "signal_sink": "List[rpp_interfaces::SignalSink]",
+        "state_provider": "rpp_interfaces::StateProvider",
+        "reference": "List[rpp_interfaces::ReferenceGenerator]",
+        "mission_monitor": "List[rpp_interfaces::MissionMonitor]"
+    },
+    "Configurations": {
+        "Default": {
+            "Components": {
+                "controller": [{
+                    "Id": "eb1fb05e-b825-4463-97ec-dfa99cd5b786",
+                    "PluginName": "rpp_control::CascadeController2"
+                }],
+                "allocator": [],
+                "signal_sink": [],
+                "state_provider": [{
+                    "Id": "65eb28d8-935c-4dbd-b7e6-10d3a535cd4b",
+                    "PluginName": "rpp_control::BufferedStateProvider"
+                }],
+                "reference": [{
+                    "Id": "935e01ce-22eb-46b6-a504-9a3d4e9701bc",
+                    "PluginName": "rpp_control::InterpolatingReference"
+                }],
+                "mission_monitor": []
+            }
+        }
+    },
+    "ActiveConfiguration": "Default"
+}

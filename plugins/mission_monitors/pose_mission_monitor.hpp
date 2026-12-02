@@ -4,6 +4,7 @@
 #include <rpp_plugin_types/rpp_interfaces/MissionMonitor.hpp>
 #include <rpp_schema/rpp_interfaces/MissionMonitorDesc.hpp>
 #include <rpp_interfaces/field_layout.hpp>
+#include <rpp_control/command_fields.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -74,7 +75,11 @@ public:
         frame, child, resource},
       {resource + ".orientation", orientation_kind, orientation_quantity,
         dimensions_ == 2 ? 1u : 4u, frame, child, resource}};
-    goal_ = rpp_interfaces::FieldLayout(fields);
+    auto goal_fields = fields;
+    for (auto & field : goal_fields) {
+      field.name = rpp_control::command_field_name(std::move(field.name));
+    }
+    goal_ = rpp_interfaces::FieldLayout(std::move(goal_fields));
     previous_goal_.resize(goal_.size());
     linear_speed_offset_ = angular_speed_offset_ = missing_offset;
     std::size_t width = goal_.size();

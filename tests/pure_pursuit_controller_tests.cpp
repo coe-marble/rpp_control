@@ -65,9 +65,9 @@ TEST_F(PurePursuitControllerTest, DescribesCurrentPathInputsAndBodyVelocityOutpu
   EXPECT_EQ(description.reference.fields.size(), 6u);
   EXPECT_EQ(description.state.fields.size(), 4u);
   ASSERT_EQ(description.control.fields.size(), 2u);
-  EXPECT_EQ(description.control.fields[0].name, "base.linearVelocity");
+  EXPECT_EQ(description.control.fields[0].name, "base.cmdLinearVelocity");
   EXPECT_EQ(description.control.fields[0].frameId, "base_link");
-  EXPECT_EQ(description.control.fields[1].name, "base.angularVelocity");
+  EXPECT_EQ(description.control.fields[1].name, "base.cmdAngularVelocity");
   const auto [command, status] = compute();
   ASSERT_EQ(status, rpp_interfaces::contract::CODE_OK);
   ASSERT_EQ(command.size(), 3u);

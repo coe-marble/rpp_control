@@ -13,12 +13,12 @@
 #include <tuple>
 #include <vector>
 
-// An explicit final cascade stage: select physical wrench references, enforce
-// available axes, and limit effort changes before the allocator receives them.
-class WrenchController2D final : public rpp_interfaces::ControlLaw
+// Forward the selected planar wrench with axis and rate limits.
+// External-versus-internal reference selection belongs to CascadeControlLaw.
+class WrenchSmoother2D final : public rpp_interfaces::ControlLaw
 {
 public:
-  explicit WrenchController2D(bool validate_compute = true)
+  explicit WrenchSmoother2D(bool validate_compute = true)
   : validate_compute_(validate_compute) {}
 
   using ParameterDescription = rpp::params::ParameterDescription;
@@ -36,7 +36,7 @@ public:
   rpp::CallbackResult on_configure(const rpp::ComponentContext & context) override
   {
     if (active_) {
-      return rpp::CallbackResult::failure("Deactivate the wrench controller before configuring");
+      return rpp::CallbackResult::failure("Deactivate the wrench smoother before configuring");
     }
     const auto frame = context.get_parameter<std::string>("frame_id");
     const auto resource = context.get_parameter<std::string>("resource");
@@ -50,9 +50,9 @@ public:
         "Wrench frame/resource must be nonempty; rates must contain three finite nonnegative values");
     }
     wrench_ = rpp_interfaces::FieldLayout({
-      {resource + ".force", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {resource + ".cmdForce", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_FORCE, 2, frame, frame, resource},
-      {resource + ".moment", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {resource + ".cmdMoment", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_MOMENT, 1, frame, frame, resource}});
     enabled_ = {context.get_parameter<bool>("enable_x"), context.get_parameter<bool>("enable_y"),
       context.get_parameter<bool>("enable_yaw")};
@@ -64,7 +64,7 @@ public:
 
   ControlLawDesc::Const getDesc() override
   {
-    if (!configured_) {throw std::logic_error("Configure the wrench controller first");}
+    if (!configured_) {throw std::logic_error("Configure the wrench smoother first");}
     return rpp_control::control_description({}, wrench_, wrench_);
   }
 
@@ -116,7 +116,7 @@ public:
   rpp::CallbackResult on_activate(const std::optional<HandoverState::Const> &) override
   {
     if (!configured_) {
-      return rpp::CallbackResult::failure("Configure the wrench controller first");
+      return rpp::CallbackResult::failure("Configure the wrench smoother first");
     }
     active_ = true;
     return {};

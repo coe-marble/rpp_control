@@ -2,11 +2,13 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include <rpp_control/command_fields.hpp>
 #include <rpp_control/pid.hpp>
 #include <rpp_control/control_plugin_contract.hpp>
 #include <rpp_control/control_auxiliary_state.hpp>
@@ -24,15 +26,17 @@ const rpp::ListConst<bool> all_inputs_valid(capnp::List<bool>::Reader{});
 const rpp::ListConst<bool> update_all_values(capnp::List<bool>::Reader{});
 constexpr auto goal_deadline = std::numeric_limits<std::uint64_t>::max();
 
-rpp::ScriptRuntime build_control_runtime()
+rpp::ScriptRuntime build_control_runtime(
+  const std::string & description = "motion_controller2d.json",
+  bool allow_dynamic_components = false)
 {
   rpp::RppDataManager data_manager(rpp::RPP_HOME);
   rpp::ComponentRuntimeBuilder builder(
-    data_manager, rpp::ClockOptions(rpp::RPP_CLOCK_MOCK));
+    data_manager, rpp::ClockOptions(rpp::RPP_CLOCK_MOCK), allow_dynamic_components);
   // Construct the selected alternative in place to avoid GCC's temporary-variant warning.
   rpp::ScriptRequest request{};
   request.source.emplace<rpp::ScriptDescriptionPath>().path =
-    "./tests/data/test_description/motion_controller2d.json";
+    "./tests/data/test_description/" + description;
   request.parts_folder = "./tests/data/test_ws_parts";
   return builder.build_script(request);
 }
@@ -71,6 +75,117 @@ ControllerState::Const application_state(
 }
 
 }  // namespace
+
+TEST(ControlSignalSinks, GathersMeasuredAndCommandedFieldsInTheSinkOrder)
+{
+  using namespace rpp_interfaces::contract;
+  rpp_interfaces::SignalRouter router;
+  const auto state = router.add_signal("state"), control = router.add_signal("control");
+  const auto actuators = router.add_signal("actuators");
+  const rpp_interfaces::FieldLayout measured({
+    {"base.position", COORDINATE_EUCLIDEAN, QUANTITY_LINEAR_POSITION, 2, "map", "base_link",
+      "base"}});
+  const rpp_interfaces::FieldLayout commands({
+    {"base.cmdForce", COORDINATE_EUCLIDEAN, QUANTITY_FORCE, 2, "base_link", "base_link", "base"}});
+  const rpp_interfaces::FieldLayout allocated({
+    {"jet.cmdThrust", COORDINATE_EUCLIDEAN, QUANTITY_NORMALIZED, 1, "base_link", "base_link",
+      "jet"}});
+  router.set_layout(state, measured);
+  router.set_layout(control, commands);
+  router.set_layout(actuators, allocated);
+  router.prepare_buffers();
+  router.signal_values(state)[0] = 1.0;
+  router.signal_values(state)[1] = 2.0;
+  router.signal_values(control)[0] = 3.0;
+  router.signal_values(control)[1] = 4.0;
+  router.signal_values(actuators)[0] = 0.5;
+  rpp_control::detail::SignalSinkInput input;
+  input.prepare(router, {state, control, actuators}, rpp_interfaces::FieldLayout({
+    allocated.fields()[0], measured.fields()[0], commands.fields()[0]}));
+  const auto values = input.gather(router);
+  ASSERT_EQ(values.size(), 5u);
+  const std::array<double, 5> expected{0.5, 1.0, 2.0, 3.0, 4.0};
+  for (std::size_t index = 0; index < expected.size(); ++index) {
+    EXPECT_DOUBLE_EQ(values[index], expected[index]);
+  }
+  router.signal_values(control)[1] = 7.0;
+  EXPECT_DOUBLE_EQ(input.gather(router)[4], 7.0);
+}
+
+TEST(ControlSignalSinks, RejectsMissingIncompatibleAndAmbiguouslyProducedFields)
+{
+  using namespace rpp_interfaces::contract;
+  rpp_interfaces::SignalRouter router;
+  const auto state = router.add_signal("state"), duplicate = router.add_signal("duplicate");
+  const rpp_interfaces::FieldLayout measured({
+    {"base.position", COORDINATE_EUCLIDEAN, QUANTITY_LINEAR_POSITION, 2, "map", "base_link",
+      "base"}});
+  router.set_layout(state, measured);
+  router.set_layout(duplicate, measured);
+  rpp_control::detail::SignalSinkInput input;
+  auto field = measured.fields()[0];
+  field.name = "base.missing";
+  EXPECT_THROW(input.prepare(router, {state}, rpp_interfaces::FieldLayout({field})),
+    std::invalid_argument);
+  field = measured.fields()[0];
+  field.frameId = "odom";
+  EXPECT_THROW(input.prepare(router, {state}, rpp_interfaces::FieldLayout({field})),
+    std::invalid_argument);
+  EXPECT_THROW(input.prepare(router, {state, duplicate}, measured), std::invalid_argument);
+  EXPECT_THROW(input.prepare(router, {state}, rpp_interfaces::FieldLayout{}),
+    std::invalid_argument);
+}
+
+TEST(ControlScriptMapping, EmptyAllocationAndSinkListsPreserveControllerCommands)
+{
+  auto runtime = build_control_runtime("control_without_allocation.json");
+  rpp_control::ControlScript script(runtime);
+  script.configure();
+  script.activate();
+  ASSERT_TRUE(script.ready());
+  EXPECT_TRUE(script.all_active());
+  rpp::List<double> goal(script.goal_layout("InterpolatingReference_comp").size());
+  ASSERT_GE(goal.size(), 7u);
+  goal[3] = 1.0;
+  goal[6] = ::schema::rpp_interfaces::REFERENCE_EXTERNAL;
+  ASSERT_EQ(script.set_point("InterpolatingReference_comp", goal, update_all_values, goal_deadline),
+    ::schema::rpp_interfaces::CODE_OK);
+  ASSERT_TRUE(script.step(0, 50000000).success());
+  EXPECT_GT(static_cast<double>(script.commands()[0]), 0.0);
+  EXPECT_TRUE(script.actuator_layout().fields().empty());
+  EXPECT_TRUE(script.actuators().empty());
+  EXPECT_FALSE(script.has_previous_control());
+  EXPECT_EQ(script.write_signals(0), ::schema::rpp_interfaces::CODE_OK);
+  script.deactivate();
+}
+
+TEST(ControlScriptMapping, InactiveAllocatorLeavesSafeActuatorsAndDoesNotStopControllerComputation)
+{
+  auto runtime = build_control_runtime();
+  rpp_control::ControlScript script(runtime);
+  script.configure();
+  script.activate();
+  rpp::List<double> goal(script.goal_layout("InterpolatingReference_comp").size());
+  ASSERT_GE(goal.size(), 7u);
+  goal[3] = 1.0;
+  goal[6] = ::schema::rpp_interfaces::REFERENCE_EXTERNAL;
+  ASSERT_EQ(script.set_point("InterpolatingReference_comp", goal, update_all_values, goal_deadline),
+    ::schema::rpp_interfaces::CODE_OK);
+  ASSERT_TRUE(script.step(0, 50000000).success());
+  ASSERT_TRUE(runtime.get_context().get_subcomponent_context("allocator",
+    "WaterjetAllocator_comp").deactivate().success);
+  script.rebuild_active_routes({});
+  const auto result = script.step(50000000, 50000000);
+  EXPECT_FALSE(result.success());
+  EXPECT_EQ(result.failed_stage, rpp_control::ControlScript::StepStage::Map);
+  EXPECT_GT(static_cast<double>(script.commands()[0]), 0.0);
+  EXPECT_FALSE(script.all_active());
+  ASSERT_FALSE(script.actuators().empty());
+  for (std::size_t index = 0; index < script.actuators().size(); ++index) {
+    EXPECT_DOUBLE_EQ(script.actuators()[index], 0.0);
+  }
+  script.deactivate();
+}
 
 TEST(ControlFieldValidation, ChecksRequiredFieldsWithoutBuildingARouteOrThrowing)
 {
@@ -116,6 +231,43 @@ TEST(ControllerLifecycle, MissingHandoverStateFieldsDoNotRejectPidActivation)
     500000000);
   EXPECT_EQ(status, ::schema::rpp_interfaces::CODE_OK);
   EXPECT_EQ(command.size(), 3u);
+  ASSERT_TRUE(cascade_context.deactivate().success);
+}
+
+TEST(ControllerLifecycle, ExpiredPoseAxisHoldsItsMeasuredStateWhileOtherAxesTrack)
+{
+  auto runtime = build_control_runtime();
+  ASSERT_TRUE(runtime.configure().success);
+  const auto & cascade_context = runtime.get_context().get_subcomponent_context("controller",
+    "CascadeController2_comp");
+  ASSERT_TRUE(cascade_context.activate().success);
+  const auto cascade = cascade_context.get_instance<rpp_interfaces::ControlLaw>();
+  const rpp_interfaces::ControlLawLayout layout(cascade->getDesc().as_struct());
+
+  rpp::List<double> measured, references, previous_control;
+  rpp::List<bool> input_valid;
+  measured.resize(layout.state().size());
+  references.resize(layout.reference_size());
+  input_valid.resize(layout.reference_size());
+  for (std::size_t index = 0; index < input_valid.size(); ++index) {
+    input_valid[index] = false;
+  }
+  // The fixture's pose comes first: x, y, yaw. Only the y command is current.
+  // The expired cmdPosition.x must fall back to measured position.x, not zero.
+  measured[0] = 4.0;
+  measured[1] = -3.0;
+  references[0] = 100.0;
+  references[1] = -2.0;
+  input_valid[1] = true;
+
+  const auto [command, status] = cascade->compute(
+    measured, references, all_axes_enabled, input_valid, previous_control, false, 0,
+    500000000);
+  ASSERT_EQ(status, ::schema::rpp_interfaces::CODE_OK);
+  ASSERT_EQ(command.size(), 3u);
+  EXPECT_DOUBLE_EQ(command[0], 0.0);
+  EXPECT_GT(command[1], 0.0);
+  EXPECT_DOUBLE_EQ(command[2], 0.0);
   ASSERT_TRUE(cascade_context.deactivate().success);
 }
 
@@ -230,7 +382,11 @@ TEST(ControllerLifecycle, CascadeSelectsStageHistoryFromSharedApplicationFields)
     {"base.force", COORDINATE_EUCLIDEAN, QUANTITY_FORCE, 2, "base_link", "base_link", "base"},
     {"base.moment", COORDINATE_EUCLIDEAN, QUANTITY_MOMENT, 1, "base_link", "base_link", "base"}});
   const auto measured_fields = rpp_interfaces::merge_fields(pose, twist);
-  const auto control_fields = rpp_interfaces::merge_fields(twist, wrench);
+  auto command_descriptions = rpp_interfaces::merge_fields(twist, wrench).fields();
+  for (auto & field : command_descriptions) {
+    field.name = rpp_control::command_field_name(std::move(field.name));
+  }
+  const rpp_interfaces::FieldLayout control_fields(std::move(command_descriptions));
   ASSERT_TRUE(cascade_context.activate(application_state(
     measured_fields, control_fields, {1.5, 0.0, 0.0, 2.5, 0.0, 0.0})).success);
 
@@ -296,7 +452,9 @@ TEST(ReferenceGenerator, ZeroHorizonReturnsOneCurrentValuePerReference)
   EXPECT_EQ(state_layout.size(), 6u);
   EXPECT_EQ(reference_layout.size(), 9u);
   EXPECT_EQ(description.targetMask.size(), reference_layout.fields().size());
-  const auto route = rpp_interfaces::field_route(reference_layout, state_layout);
+  const rpp_interfaces::FieldLayout measured_commands(
+    rpp_control::command_fields(description.state).fields);
+  const auto route = rpp_interfaces::field_route(reference_layout, measured_commands);
   rpp::List<double> measured;
   measured.resize(state_layout.size());
   measured[0] = 3.0;
@@ -307,11 +465,12 @@ TEST(ReferenceGenerator, ZeroHorizonReturnsOneCurrentValuePerReference)
   auto [values, status] = generator->sample(measured, 0);
   ASSERT_EQ(status, ::schema::rpp_interfaces::CODE_OK);
   ASSERT_EQ(values.size(), reference_layout.size());
+  std::vector<double> expected(reference_layout.size(), 0.0);
   for (std::size_t scalar = 0; scalar < route.size(); ++scalar) {
-    EXPECT_DOUBLE_EQ(values[route[scalar]], measured[scalar]);
+    expected[route[scalar]] = measured[scalar];
   }
-  for (std::size_t scalar = state_layout.size(); scalar < reference_layout.size(); ++scalar) {
-    EXPECT_DOUBLE_EQ(values[scalar], 0.0);
+  for (std::size_t scalar = 0; scalar < expected.size(); ++scalar) {
+    EXPECT_DOUBLE_EQ(values[scalar], expected[scalar]);
   }
   ASSERT_TRUE(context.deactivate().success);
 }
@@ -615,6 +774,37 @@ TEST(ControlScriptStep, AdvancesStagedPathsAndTrajectories)
   EXPECT_DOUBLE_EQ(script.references()[0], 0.0);
   ASSERT_TRUE(script.step(1500000000, 500000000).success());
   EXPECT_DOUBLE_EQ(script.references()[0], 0.5);
+  script.deactivate();
+}
+
+TEST(ControlScriptGoals, LongPathsAreNotExpandedIntoTheDerivedReferenceWindow)
+{
+  auto runtime = build_control_runtime("motion_controller2d.json", true);
+  ASSERT_TRUE(runtime.configure().success);
+  ASSERT_TRUE(runtime.unload_component("reference", "InterpolatingReference_comp").success);
+  ASSERT_TRUE(runtime.load_component(
+    "reference", "path_reference", "./tests/data/path_reference_overrides").success);
+  rpp_control::ControlScript script(runtime);
+  script.configure();
+  script.activate();
+
+  const auto generator = runtime.get_context()
+    .get_subcomponent_context("reference", "path_reference")
+    .get_instance<rpp_interfaces::ReferenceGenerator>();
+  const auto output_width = rpp_interfaces::FieldLayout(
+    generator->getDesc().as_struct().reference.fields).size();
+  const auto target_width = script.goal_layout("path_reference").size();
+  constexpr std::size_t point_count = 50000;
+  rpp::List<double> values(point_count * target_width);
+  for (std::size_t point = 0; point < point_count; ++point) {
+    values[point * target_width] = static_cast<double>(point);
+  }
+  ASSERT_LE(values.size(), rpp_interfaces::ReferenceHorizon::max_values);
+  ASSERT_GT(point_count * output_width, rpp_interfaces::ReferenceHorizon::max_values);
+  ASSERT_EQ(script.set_path("path_reference", values, update_all_values, goal_deadline),
+    ::schema::rpp_interfaces::CODE_OK);
+  EXPECT_EQ(script.sample(0), ::schema::rpp_interfaces::CODE_OK);
+  EXPECT_TRUE(script.has_active_goal());
   script.deactivate();
 }
 
@@ -1021,7 +1211,7 @@ TEST(ControlScriptBindings, RoutesAxisFlagsAndPreservesThemWhenRebuildingActiveR
   script.configure();
   script.activate();
   ASSERT_EQ(script.enabled_axes().size(), 3u);
-  // Disable only sideways force within the two-scalar base.force field.
+  // Disable only sideways force within the two-scalar base.cmdForce field.
   script.enabled_axes()[1] = false;
   script.references()[3] = 1.0;
   script.references()[4] = 2.0;

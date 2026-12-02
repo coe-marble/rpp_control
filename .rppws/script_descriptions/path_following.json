@@ -4,6 +4,7 @@
     "Spec": {
         "controller": "List[rpp_interfaces::ControlLaw]",
         "allocator": "List[rpp_interfaces::ActuationMapper]",
+        "signal_sink": "List[rpp_interfaces::SignalSink]",
         "state_provider": "rpp_interfaces::StateProvider",
         "reference": "List[rpp_interfaces::ReferenceGenerator]",
         "mission_monitor": "List[rpp_interfaces::MissionMonitor]"
@@ -23,6 +24,7 @@
                 "reference": [
                     {"Id": "4eefdb33-7749-41af-8bc9-d04e4e342497", "PluginName": "rpp_control::PlanarPathReference"}
                 ],
+                "signal_sink": [],
                 "mission_monitor": [
                     {"Id": "b60535a5-0dbe-4176-ac71-5a13d3e6c08f", "PluginName": "rpp_control::PoseMissionMonitor"},
                     {"Id": "9afc2b7d-d1b5-41bd-a5b6-dd86ff5bd417", "PluginName": "rpp_control::ProgressMissionMonitor"}

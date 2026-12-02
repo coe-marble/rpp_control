@@ -7,6 +7,7 @@
 #include <rpp_plugin_types/rpp_interfaces/ControlLaw.hpp>
 #include <rpp_control/control_plugin_contract.hpp>
 #include <rpp_control/control_auxiliary_state.hpp>
+#include <rpp_control/command_fields.hpp>
 #include <rpp_control/detail/field_values.hpp>
 #include <rpp_control/numeric_output_pool.hpp>
 #include <rpp_control/pid.hpp>
@@ -292,6 +293,14 @@ protected:
         return rpp::CallbackResult::failure("PID commands must use Euclidean coordinates");
       }
     }
+    // An expired command holds its corresponding measured state. Match names
+    // such as cmdLinearVelocity to linearVelocity, retaining all field metadata.
+    auto measured_references = references.fields();
+    for (auto & field : measured_references) {
+      field.name = measured_field_name(std::move(field.name));
+    }
+    auto reference_state_route = rpp_interfaces::field_route(
+      state, rpp_interfaces::FieldLayout(std::move(measured_references)));
     std::array<PID, N> pids{};
     for (std::size_t i = 0; i < N; ++i) {pids[i] = PID(parameters[i], validate_compute_);}
     outputs_.prepare(N);
@@ -308,7 +317,7 @@ protected:
     auxiliary_axes_ = rpp_interfaces::FieldLayout(std::move(auxiliary_axes));
     state_size_ = state_.size();
     reference_size_ = references_.size();
-    reference_state_route_ = rpp_interfaces::field_route(state_, references_);
+    reference_state_route_ = std::move(reference_state_route);
     effective_references_.resize(reference_size_);
     previous_input_valid_.assign(reference_size_, true);
     angular_ = angular;

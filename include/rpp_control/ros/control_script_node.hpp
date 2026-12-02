@@ -167,7 +167,7 @@ private:
 
   Status control_tick(
     ControlScript & script, WorkerBindings & bindings, const Inputs & input,
-    std::uint64_t ros_time, Duration dt);
+    std::uint64_t ros_time, Duration dt, bool & signals_dispatched);
 
   void mark_worker_failed();
 

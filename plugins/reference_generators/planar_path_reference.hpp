@@ -16,6 +16,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 class PlanarPathReference final : public rpp_interfaces::ReferenceGenerator
 {
@@ -61,6 +62,8 @@ public:
     rpp_control::PlanarPathLayout layout(static_cast<std::size_t>(capacity));
     auto fields = layout.fields(resource, frame, child);
     rpp_interfaces::FieldLayout state({fields[0], fields[1]});
+    fields = layout.command_fields(resource, frame, child);
+    std::vector<rpp_interfaces::Field> target_fields{fields[0], fields[1]};
     const auto additional = context.get_parameter<FieldsDesc>("additional_targets");
     for (const auto & field : additional.fields) {
       if (field.kind != rpp_interfaces::contract::COORDINATE_EUCLIDEAN &&
@@ -70,17 +73,20 @@ public:
           "additional_targets supports Euclidean and angle fields");
       }
       fields.push_back(field);
+      target_fields.push_back(field);
     }
     rpp_interfaces::FieldLayout output(std::move(fields));
+    rpp_interfaces::FieldLayout targets(std::move(target_fields));
     rpp::List<double> held_targets;
     held_targets.resize(output.size() - layout.size());
     rpp::List<bool> target_mask;
-    target_mask.resize(output.size());
-    for (std::size_t scalar = 0; scalar < output.size(); ++scalar) {
-      target_mask[scalar] = scalar < 3 || scalar >= layout.size();
+    target_mask.resize(targets.size());
+    for (std::size_t scalar = 0; scalar < targets.size(); ++scalar) {
+      target_mask[scalar] = true;
     }
     layout_ = layout;
     output_ = std::move(output);
+    targets_ = std::move(targets);
     state_ = std::move(state);
     held_targets_ = std::move(held_targets);
     all_targets_mask_ = std::move(target_mask);
@@ -143,6 +149,7 @@ public:
     outputs_.clear();
     state_ = {};
     output_ = {};
+    targets_ = {};
     held_targets_.resize(0);
     all_targets_mask_.resize(0);
     return {};
@@ -151,7 +158,7 @@ public:
   std::uint8_t setPoint(rpp::ListConst<double> values, rpp::ListConst<bool> mask) override
   {
     if (!configured_ || !bound_) {return rpp_interfaces::contract::CODE_NOT_READY;}
-    if (values.size() != output_.size()) {return rpp_interfaces::contract::CODE_INVALID_INPUT;}
+    if (values.size() != targets_.size()) {return rpp_interfaces::contract::CODE_INVALID_INPUT;}
     return setPath(values, mask);
   }
 
@@ -159,37 +166,34 @@ public:
   {
     if (!configured_ || !bound_) {return rpp_interfaces::contract::CODE_NOT_READY;}
     const rpp::ListConst<bool> selected = mask.empty() ? all_targets_mask_ : mask;
-    if (selected.size() != output_.size() || values.empty() ||
-      values.size() % output_.size() != 0 ||
-      values.size() / output_.size() > max_points_ ||
+    if (selected.size() != targets_.size() || values.empty() ||
+      values.size() % targets_.size() != 0 ||
+      values.size() / targets_.size() > max_points_ ||
       selected[0] != selected[1] || selected[1] != selected[2])
     {
       return rpp_interfaces::contract::CODE_INVALID_INPUT;
     }
-    // Derived path fields cannot be submitted as targets. Pose updates are atomic;
-    // cascade overrides can change independently without restarting path progress.
-    for (std::size_t scalar = 3; scalar < layout_.size(); ++scalar) {
-      if (selected[scalar]) {return rpp_interfaces::contract::CODE_INVALID_INPUT;}
-    }
-    for (std::size_t row = 0; row < values.size(); row += output_.size()) {
-      if (!output_.valid_update(values, selected, row)) {
+    // Targets contain pose and optional overrides, without the sampled path window.
+    // Pose updates are atomic; overrides remain constant along each submitted path.
+    for (std::size_t row = 0; row < values.size(); row += targets_.size()) {
+      if (!targets_.valid_update(values, selected, row)) {
         return rpp_interfaces::contract::CODE_INVALID_INPUT;
       }
-      for (std::size_t scalar = layout_.size(); scalar < output_.size(); ++scalar) {
+      for (std::size_t scalar = 3; scalar < targets_.size(); ++scalar) {
         if (selected[scalar] && values[row + scalar] != values[scalar]) {
           return rpp_interfaces::contract::CODE_INVALID_INPUT;
         }
       }
     }
     try {
-      if (selected[0] && !path_.set_path(values, output_.size(), max_points_)) {
+      if (selected[0] && !path_.set_path(values, targets_.size(), max_points_)) {
         return rpp_interfaces::contract::CODE_INVALID_INPUT;
       }
     } catch (const std::bad_alloc &) {
       return rpp_interfaces::contract::CODE_BUDGET_EXCEEDED;
     }
-    for (std::size_t scalar = layout_.size(); scalar < output_.size(); ++scalar) {
-      if (selected[scalar]) {held_targets_[scalar - layout_.size()] = values[scalar];}
+    for (std::size_t scalar = 3; scalar < targets_.size(); ++scalar) {
+      if (selected[scalar]) {held_targets_[scalar - 3] = values[scalar];}
     }
     return rpp_interfaces::contract::CODE_OK;
   }
@@ -265,7 +269,7 @@ private:
 
   rpp_control::PlanarPathLayout layout_{256};
   rpp_control::PlanarPath path_;
-  rpp_interfaces::FieldLayout state_, output_;
+  rpp_interfaces::FieldLayout state_, output_, targets_;
   rpp::List<double> held_targets_;
   rpp::List<bool> all_targets_mask_;
   rpp_control::NumericOutputPool outputs_;

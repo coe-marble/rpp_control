@@ -28,6 +28,7 @@
                         "PluginName": "rpp_control::InterpolatingReference"
                     }
                 ],
+                "signal_sink": [],
                 "mission_monitor": [
                     {
                         "Id": "b60535a5-0dbe-4176-ac71-5a13d3e6c08f",
@@ -49,6 +50,7 @@
     "Spec": {
         "controller": "List[rpp_interfaces::ControlLaw]",
         "allocator": "List[rpp_interfaces::ActuationMapper]",
+        "signal_sink": "List[rpp_interfaces::SignalSink]",
         "state_provider": "rpp_interfaces::StateProvider",
         "reference": "List[rpp_interfaces::ReferenceGenerator]",
         "mission_monitor": "List[rpp_interfaces::MissionMonitor]"

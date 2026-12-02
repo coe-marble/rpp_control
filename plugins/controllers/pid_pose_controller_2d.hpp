@@ -33,12 +33,12 @@ public:
         rpp_interfaces::contract::QUANTITY_ANGULAR_POSITION, 1, frame, child, resource}
     }};
     FieldsDesc commands{{
-      {resource + ".linearVelocity", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {resource + ".cmdLinearVelocity", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_LINEAR_VELOCITY, 2, child, child, resource},
-      {resource + ".angularVelocity", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {resource + ".cmdAngularVelocity", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_ANGULAR_VELOCITY, 1, child, child, resource}
     }};
-    return configure_pid(context, state, state, commands, {
+    return configure_pid(context, state, rpp_control::command_fields(state), commands, {
       context.get_parameter<PidParameters>("pid_x"),
       context.get_parameter<PidParameters>("pid_y"),
       context.get_parameter<PidParameters>("pid_n")}, {false, false, true});

@@ -37,11 +37,12 @@ void NavigationInterface::bind_path_state()
     if (!generator_.empty() && interface.name != generator_) {continue;}
     for (const auto & position : interface.layout.fields) {
       if (position.resource.empty() || (!resource_.empty() && position.resource != resource_) ||
-        position.name != position.resource + ".position" ||
+        position.name != position.resource + ".cmdPosition" ||
         position.quantity != Field::QUANTITY_LINEAR_POSITION || position.frame_id.empty() ||
         position.coordinate_kind != Field::COORDINATE_EUCLIDEAN ||
         (position.width != 2 && position.width != 3)) {continue;}
-      const auto * orientation = find_field(interface.layout, position.resource + ".orientation");
+      const auto * orientation = find_field(interface.layout,
+          position.resource + ".cmdOrientation");
       if (orientation && !compatible(Kind::Pose, position, *orientation)) {continue;}
       ++matches;
       path_binding_ = prepare_binding(Kind::Pose, interface, position,
@@ -52,8 +53,10 @@ void NavigationInterface::bind_path_state()
   if (matches != 1) {path_binding_.reset(); return;}
   const auto measured = node_helpers::describe_layout(node_.layout_->measured_fields);
   const auto & target = path_binding_->linear;
-  const auto * position = find_field(measured, target.name);
-  if (position && same_field(target, *position)) {
+  auto measured_target = target;
+  measured_target.name = target.resource + ".position";
+  const auto * position = find_field(measured, measured_target.name);
+  if (position && same_field(measured_target, *position)) {
     PathStateRoute route;
     route.position = *position;
     const auto * orientation = find_field(measured, target.resource + ".orientation");
@@ -75,27 +78,37 @@ void NavigationInterface::bind_path_state()
   }
 }
 
-bool NavigationInterface::valid_path(const nav_msgs::msg::Path & path) const
+const char * NavigationInterface::path_validation_error(const nav_msgs::msg::Path & path) const
 {
-  if (!path_binding_ || path.poses.empty() || path.header.frame_id != path_binding_->frame ||
-    path.poses.size() >
+  if (!path_binding_) {return "no path binding is configured";}
+  if (path.poses.empty()) {return "path contains no poses";}
+  if (!navigation_frames_match(path.header.frame_id, path_binding_->frame)) {
+    return "path frame does not match the configured frame";
+  }
+  if (path.poses.size() >
     rpp_interfaces::ReferenceHorizon::max_values / path_binding_->goal.values.size())
   {
-    return false;
+    return "path exceeds the reference horizon capacity";
   }
   for (const auto & point : path.poses) {
-    if (!point.header.frame_id.empty() && point.header.frame_id != path.header.frame_id) {
-      return false;
+    if (!point.header.frame_id.empty() &&
+      !navigation_frames_match(point.header.frame_id, path.header.frame_id))
+    {
+      return "a pose frame does not match the path frame";
     }
     const auto & p = point.pose.position;
-    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {return false;}
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+      return "path contains a non-finite position";
+    }
     if (path_binding_->angular.width) {
       const auto & q = point.pose.orientation;
       const double norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-      if (!std::isfinite(norm) || std::abs(norm - 1.0) > 1e-3) {return false;}
+      if (!std::isfinite(norm) || std::abs(norm - 1.0) > 1e-3) {
+        return "path contains an orientation that is not a unit quaternion";
+      }
     }
   }
-  return true;
+  return nullptr;
 }
 
 std::optional<NavigationInterface::PathSnapshot> NavigationInterface::path_snapshot()
@@ -147,15 +160,26 @@ std::optional<NavigationInterface::PathSnapshot> NavigationInterface::path_snaps
 rclcpp_action::GoalResponse NavigationInterface::accept_path(
   const rclcpp_action::GoalUUID &, std::shared_ptr<const FollowPath::Goal> goal)
 {
+  const auto reject = [this](const char * reason) {
+      RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
+        "FollowPath rejected: %s", reason);
+      return rclcpp_action::GoalResponse::REJECT;
+    };
   // Check the current generator, including after runtime replacement.
-  if (!supports_path() || !valid_path(goal->path) || !path_snapshot() ||
-    (!goal->controller_id.empty() && goal->controller_id != "rpp" &&
-    goal->controller_id != "FollowPath") ||
-    !goal->progress_checker_id.empty() || !goal->path_handler_id.empty())
+  if (!supports_path()) {return reject("current reference generator must support setPath");}
+  if (const auto * error = path_validation_error(goal->path)) {
+    return reject(error);
+  }
+  if (!path_snapshot()) {
+    return reject("control must be enabled and ready with fresh measured state");
+  }
+  if (!goal->controller_id.empty() && goal->controller_id != "rpp" &&
+    goal->controller_id != "FollowPath")
   {
-    RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
-      "FollowPath rejected: check setPath support, path/frame, enable/state, and plugin IDs (controller_id is 'rpp' or 'FollowPath').");
-    return rclcpp_action::GoalResponse::REJECT;
+    return reject("controller_id must be empty, 'rpp', or 'FollowPath'");
+  }
+  if (!goal->progress_checker_id.empty() || !goal->path_handler_id.empty()) {
+    return reject("progress_checker_id and path_handler_id must be empty");
   }
   try {
     std::lock_guard<std::mutex> tick_lock(node_.control_tick_mutex_);
@@ -188,7 +212,7 @@ rclcpp_action::GoalResponse NavigationInterface::accept_path(
 
 void NavigationInterface::start_path(std::shared_ptr<PathHandle> goal)
 {
-  if (!supports_path() || !valid_path(goal->get_goal()->path)) {
+  if (!supports_path() || path_validation_error(goal->get_goal()->path)) {
     auto result = std::make_shared<FollowPath::Result>();
     result->error_code = FollowPath::Result::INVALID_PATH;
     result->error_msg = "Reference generator no longer supports setPath, or path binding changed.";
@@ -227,7 +251,7 @@ void NavigationInterface::start_path(std::shared_ptr<PathHandle> goal)
 
 bool NavigationInterface::submit_path(const nav_msgs::msg::Path & path, bool new_mission)
 {
-  if (!supports_path() || !valid_path(path)) {return false;}
+  if (!supports_path() || path_validation_error(path)) {return false;}
   auto & binding = *path_binding_;
   const auto width = binding.goal.values.size();
   rpp::List<double> values;

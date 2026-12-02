@@ -6,6 +6,7 @@
 #include <rpp_plugin_types/rpp_interfaces/ReferenceGenerator.hpp>
 #include <capnp_gen/rpp_interfaces/reference/constants.capnp.h>
 #include <rpp_control/angle.hpp>
+#include <rpp_control/command_fields.hpp>
 #include <rpp_interfaces/field_layout.hpp>
 #include <rpp_interfaces/reference_horizon.hpp>
 #include <rpp_control/numeric_output_pool.hpp>
@@ -70,8 +71,11 @@ public:
           "Interpolating references must be selected as goal fields");
       }
       const auto & destination = output.ranges()[i];
+      const auto measured_name = rpp_control::measured_field_name(reference.name);
       const auto found = std::find_if(state.fields().begin(), state.fields().end(),
-          [&](const rpp_interfaces::Field & field) {return field.name == reference.name;});
+          [&](const rpp_interfaces::Field & field) {
+            return field.name == measured_name;
+          });
       if (found == state.fields().end()) {
         // Reference-only fields, such as cascade selectors, need no measured source.
         selected.push_back({missing_source, destination.offset, destination.size, reference.kind});

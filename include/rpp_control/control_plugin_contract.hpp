@@ -1,5 +1,7 @@
 #pragma once
 
+#include <rpp_control/command_fields.hpp>
+
 #include <rpp_interfaces/field_routing.hpp>
 #include <rpp_interfaces/control_law_layout.hpp>
 #include <rpp_schema/rpp_interfaces/ControlLawDesc.hpp>

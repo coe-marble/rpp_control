@@ -40,7 +40,9 @@ void BasicControlScript<Concurrent>::deactivate()
 template<bool Concurrent>
 bool BasicControlScript<Concurrent>::all_active() const
 {
-  if (!configured_ || !state_source_active() || !rejected_bindings_.empty()) {
+  if (!configured_ || !state_source_active() || !rejected_bindings_.empty() ||
+    !actuator_routes_complete_)
+  {
     return false;
   }
   for (const auto & generator : reference_generators_) {
@@ -64,6 +66,9 @@ bool BasicControlScript<Concurrent>::all_active() const
     {
       return false;
     }
+  }
+  for (const auto & sink : signal_sinks_) {
+    if (!component_active<rpp_interfaces::SignalSink>(signal_sink_slot_, sink)) {return false;}
   }
   return true;
 }

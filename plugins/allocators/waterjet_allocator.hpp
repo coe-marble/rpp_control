@@ -61,14 +61,14 @@ public:
       {resource + ".angularVelocity", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_ANGULAR_VELOCITY, 1, frame, frame, resource}});
     rpp_interfaces::FieldLayout commands({
-      {resource + ".force", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {resource + ".cmdForce", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_FORCE, 2, frame, frame, resource},
-      {resource + ".moment", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {resource + ".cmdMoment", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_MOMENT, 1, frame, frame, resource}});
     rpp_interfaces::FieldLayout actuators({
-      {actuator + ".thrust", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {actuator + ".cmdThrust", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_NORMALIZED, 1, frame, frame, actuator},
-      {actuator + ".nozzle", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {actuator + ".cmdNozzle", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_NORMALIZED, 1, frame, frame, actuator}});
     rpp_control::NumericOutputPool actuator_outputs, realized_outputs;
     actuator_outputs.prepare(2);

@@ -8,11 +8,13 @@
 #include <rpp_plugin_types/rpp_interfaces/ReferenceGenerator.hpp>
 #include <rpp_plugin_types/rpp_interfaces/ControlLaw.hpp>
 #include <rpp_plugin_types/rpp_interfaces/ActuationMapper.hpp>
+#include <rpp_plugin_types/rpp_interfaces/SignalSink.hpp>
 #include <rpp_control/control_plugin_contract.hpp>
 #include <rpp_control/auxiliary_state.hpp>
 #include <rpp_control/control_auxiliary_state.hpp>
 #include <rpp_control/mission_supervision.hpp>
 #include <rpp_control/detail/control_bindings.hpp>
+#include <rpp_control/detail/signal_sink_input.hpp>
 #include <rpp_control/detail/field_values.hpp>
 #include <rpp_interfaces/signal_router.hpp>
 #include <rpp_schema/rpp_interfaces/LimitDesc.hpp>
@@ -54,13 +56,6 @@ class BasicControlScript
     RouteId state_route = missing_source;
     bool routed = true;
     std::uint8_t status = rpp_interfaces::contract::CODE_NOT_READY;
-  };
-
-  struct GeneratorGoal
-  {
-    rpp::List<double> values;
-    rpp::List<bool> mask;
-    rpp::List<std::uint64_t> arrival_times_ns;
   };
 
   struct BoundHorizon
@@ -129,13 +124,19 @@ class BasicControlScript
     bool commands_active = false;
   };
 
+  struct SignalSinkBinding : ComponentRoutes
+  {
+    detail::SignalSinkInput input;
+  };
+
 public:
   enum class StepStage
   {
     None,
     Sample,
     Compute,
-    Map
+    Map,
+    Write
   };
 
   struct StepResult
@@ -154,6 +155,7 @@ public:
     {"reference", "List[rpp_interfaces::ReferenceGenerator]"},
     {"controller", "List[rpp_interfaces::ControlLaw]"},
     {"allocator", "List[rpp_interfaces::ActuationMapper]"},
+    {"signal_sink", "List[rpp_interfaces::SignalSink]"},
     {"mission_monitor", "List[rpp_interfaces::MissionMonitor]"}
   )
 
@@ -230,6 +232,9 @@ public:
   std::uint8_t compute(std::uint64_t time_ns, std::uint64_t dt_ns);
 
   std::uint8_t commandMap(std::uint64_t dt_ns);
+
+  // Submit exactly the current state/command fields requested by each sink.
+  std::uint8_t write_signals(std::uint64_t time_ns);
 
   void reset();
 
@@ -334,6 +339,8 @@ private:
 
   void collect_allocators(const ComponentStatuses & components);
 
+  void connect_signal_sinks(const ComponentStatuses & components);
+
   void connect_state_inputs(ComponentRoutes & component);
 
   void connect_reference_generators(const ComponentStatuses & components);
@@ -348,12 +355,6 @@ private:
     rpp::ListConst<bool> mask, std::uint64_t deadline_ns, std::uint8_t feature,
     const rpp::ListConst<std::uint64_t> * times_ns = nullptr);
 
-  // Inputs are validated by stage_goal; the output is usable only on success.
-  std::uint8_t prepare_goal(
-    const ReferenceGeneratorBinding & generator,
-    rpp::ListConst<double> values, rpp::ListConst<bool> mask, std::size_t rows,
-    GeneratorGoal & goal) const;
-
   // Execution implementation.
   // step() validates the frame once; these stages retain output and component guards.
   std::uint8_t sample_unchecked(std::uint64_t time_ns);
@@ -361,6 +362,8 @@ private:
   std::uint8_t compute_unchecked(std::uint64_t time_ns, std::uint64_t dt_ns);
 
   std::uint8_t command_map_unchecked(std::uint64_t dt_ns);
+
+  std::uint8_t write_signals_unchecked(std::uint64_t time_ns);
 
   std::uint8_t compute_actuator_commands(std::uint64_t dt_ns);
 
@@ -410,6 +413,7 @@ private:
   const std::string reference_slot_ = "reference";
   const std::string controller_slot_ = "controller";
   const std::string allocator_slot_ = "allocator";
+  const std::string signal_sink_slot_ = "signal_sink";
   bool preview_only_ = false;
   std::function<void(const std::string &)> report_binding_error_;
   std::function<void(const std::string &)> report_warning_;
@@ -431,6 +435,8 @@ private:
   std::vector<ReferenceGeneratorBinding> reference_generators_;
   std::vector<ControllerBinding> controllers_;
   std::vector<AllocatorBinding> allocators_;
+  std::vector<SignalSinkBinding> signal_sinks_;
+  bool actuator_routes_complete_ = true;
   std::map<std::string, BoundHorizon> bound_generator_horizons_;
 
   // Actuator constraints and per-tick validity/history.

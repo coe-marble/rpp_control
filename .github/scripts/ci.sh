@@ -7,14 +7,16 @@ for package in rpp_common rpp_plugin_registrator rpp_orchestrator rpp_py rpp_cli
   python -m pip install --no-deps -e "rpp_dev/src/$package"
 done
 
-# Resolve the ROS dependencies declared by this library and the C++ runtime.
+# Resolve system dependencies. The RPP Python dependencies were installed above.
 apt-get update
 apt-get install --no-install-recommends -y python3-rosdep
 if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
   rosdep init
 fi
 rosdep update --rosdistro lyrical
-rosdep install --from-paths libraries/rpp_control rpp_dev/src/rpp_cpp rpp_dev/src/rpp_interfaces rpp_dev/src/rpp_ros2 libraries/rpp_ros_interfaces --ignore-src --rosdistro lyrical -r -y
+rosdep install --from-paths libraries/rpp_control rpp_dev/src/rpp_cpp rpp_dev/src/rpp_interfaces \
+  rpp_dev/src/rpp_ros2 libraries/rpp_ros_interfaces --ignore-src --rosdistro lyrical \
+  --skip-keys 'rpp_common rpp_plugin_registrator' -r -y
 
 colcon build --base-paths rpp_dev/src/rpp_cpp rpp_dev/src/rpp_interfaces libraries/rpp_ros_interfaces rpp_dev/src/rpp_ros2 \
   --symlink-install --cmake-args -DBUILD_TESTING=OFF \

@@ -21,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -78,7 +79,7 @@ private:
   void initialize_follow_path();
   void bind_path_state();
   bool supports_path() const;
-  bool valid_path(const nav_msgs::msg::Path & path) const;
+  const char * path_validation_error(const nav_msgs::msg::Path & path) const;
   std::optional<PathSnapshot> path_snapshot();
   rclcpp_action::GoalResponse accept_path(
     const rclcpp_action::GoalUUID &, std::shared_ptr<const FollowPath::Goal> goal);
@@ -99,6 +100,7 @@ private:
     const std::array<double, 3> & linear, const std::array<double, 4> & angular,
     const std::array<bool, 6> * mask = nullptr, const std::string & token = "");
 
+  static bool navigation_frames_match(std::string_view received, std::string_view expected);
   static bool same_field(const Field & left, const Field & right);
   static const Field * find_field(
     const rpp_ros_interfaces::msg::NumericLayout & layout, const std::string & name);

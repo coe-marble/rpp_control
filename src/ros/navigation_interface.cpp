@@ -69,6 +69,16 @@ NavigationInterface::NavigationInterface(ControlScriptNode & node)
       [this](WrenchReference::ConstSharedPtr message) {receive_external_wrench(*message);});
 }
 
+bool NavigationInterface::navigation_frames_match(
+  std::string_view received,
+  std::string_view expected)
+{
+  // A single leading slash does not change the frame used by a navigation command.
+  if (received.starts_with('/')) {received.remove_prefix(1);}
+  if (expected.starts_with('/')) {expected.remove_prefix(1);}
+  return !received.empty() && received == expected;
+}
+
 bool NavigationInterface::same_field(const Field & left, const Field & right)
 {
   return left.name == right.name && left.coordinate_kind == right.coordinate_kind &&
@@ -144,10 +154,10 @@ NavigationInterface::Binding NavigationInterface::prepare_binding(
       continue;
     }
     const auto prefix = "." + linear.resource + ".";
-    const bool velocity_linear = field.name.ends_with(prefix + "linearVelocity.selection");
-    const bool velocity_angular = field.name.ends_with(prefix + "angularVelocity.selection");
-    const bool force = field.name.ends_with(prefix + "force.selection");
-    const bool moment = field.name.ends_with(prefix + "moment.selection");
+    const bool velocity_linear = field.name.ends_with(prefix + "cmdLinearVelocity.selection");
+    const bool velocity_angular = field.name.ends_with(prefix + "cmdAngularVelocity.selection");
+    const bool force = field.name.ends_with(prefix + "cmdForce.selection");
+    const bool moment = field.name.ends_with(prefix + "cmdMoment.selection");
     const bool angular_selection = velocity_angular || moment;
     if (!(velocity_linear || velocity_angular || force || moment) ||
       field.width != (angular_selection ? (linear.width == 2 ? 1u : 3u) : linear.width)) {continue;}
@@ -166,8 +176,9 @@ NavigationInterface::Binding NavigationInterface::prepare_binding(
 void NavigationInterface::accept_layout(const Layout & layout)
 {
   std::array<Routes, 3> prepared;
-  const std::array<std::string, 3> linear_names{"position", "linearVelocity", "force"};
-  const std::array<std::string, 3> angular_names{"orientation", "angularVelocity", "moment"};
+  const std::array<std::string, 3> linear_names{"cmdPosition", "cmdLinearVelocity", "cmdForce"};
+  const std::array<std::string, 3> angular_names{"cmdOrientation", "cmdAngularVelocity",
+    "cmdMoment"};
   for (std::size_t index = 0; index < prepared.size(); ++index) {
     std::size_t matches = 0;
     const auto kind = static_cast<Kind>(index);
@@ -278,10 +289,23 @@ void NavigationInterface::submit(
     };
   auto & routes = bindings_[static_cast<std::size_t>(kind)];
   const bool override_reference_token = access == GoalAccess::VelocityOverride;
-  const auto interface = node_.is_dev_ || override_reference_token ?
+  const bool token_not_required = node_.is_dev_ || override_reference_token;
+  const auto interface = token_not_required ?
     routes.navigation_interface : node_.reference_claims_.interface_for(token);
   if (!interface) {
-    reject("reference token is invalid or no unique navigation target is configured"); return;
+    if (!token_not_required) {
+      reject("reference token is invalid");
+    } else if (kind == Kind::Twist) {
+      reject(
+          "no unique velocity reference is available; check controller configuration and control/layout");
+    } else if (kind == Kind::Wrench) {
+      reject(
+          "no unique wrench reference is available; check controller configuration and control/layout");
+    } else {
+      reject(
+          "no unique pose reference is available; check controller configuration and control/layout");
+    }
+    return;
   }
   const auto route = routes.interfaces.find(*interface);
   if (route == routes.interfaces.end()) {
@@ -304,7 +328,7 @@ void NavigationInterface::submit(
     static_cast<builtin_interfaces::msg::Time>(received_at) : header.stamp;
   const auto deadline = time_helpers::navigation_deadline(stamp, received_at, command_timeout_);
   if (!deadline) {reject("invalid, future, or stale timestamp"); return;}
-  if (header.frame_id != binding.frame) {
+  if (!navigation_frames_match(header.frame_id, binding.frame)) {
     reject("frame_id does not match the declared reference frame"); return;
   }
   for (std::size_t axis = 0; axis < binding.linear.width; ++axis) {
