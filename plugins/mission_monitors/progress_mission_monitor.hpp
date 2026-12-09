@@ -29,8 +29,8 @@ public:
     ParameterDescription::create<std::string>("frame_id", "map"),
     ParameterDescription::create<std::string>("child_frame_id", "base_link"),
     ParameterDescription::create<std::int64_t>("dimensions", 2),
-    ParameterDescription::create<double>("required_movement_radius", 0.5),
-    ParameterDescription::create<double>("movement_time_allowance", 10.0),
+    ParameterDescription::create<double>("required_movement_radius", 0.5, false),
+    ParameterDescription::create<double>("movement_time_allowance", 10.0, false),
     ParameterDescription::create<double>("max_tracking_error", -1.0)
   )
 
@@ -48,10 +48,7 @@ public:
     const double tracking = context.get_parameter<double>("max_tracking_error");
     if (resource.empty() || frame.empty() || child.empty() ||
       (dimensions != 2 && dimensions != 3) ||
-      !std::isfinite(movement) || movement <= 0.0 || !std::isfinite(allowance) ||
-      allowance <= 0.0 ||
-      static_cast<long double>(allowance) * 1e9L < 1.0L ||
-      static_cast<long double>(allowance) * 1e9L > std::numeric_limits<std::uint64_t>::max() ||
+      !valid_movement(movement) || !valid_allowance(allowance) ||
       !std::isfinite(tracking) || (tracking < 0.0 && tracking != -1.0))
     {
       return rpp::CallbackResult::failure(
@@ -73,6 +70,30 @@ public:
     tracking_limit_ = tracking;
     configured_ = true;
     reset();
+    return {};
+  }
+
+  rpp::CallbackResult on_override_parameters(const rpp::params::Parameters & changes) override
+  {
+    const auto movement = changes.contains("required_movement_radius") ?
+      changes.get<double>("required_movement_radius") : movement_radius_;
+    auto allowance = allowance_ns_;
+    if (changes.contains("movement_time_allowance")) {
+      const auto seconds = changes.get<double>("movement_time_allowance");
+      if (!valid_allowance(seconds)) {
+        return rpp::CallbackResult::failure("movement_time_allowance must be a positive duration");
+      }
+      allowance = static_cast<std::uint64_t>(static_cast<long double>(seconds) * 1e9L);
+    }
+    if (!valid_movement(movement)) {
+      return rpp::CallbackResult::failure("required_movement_radius must be finite and positive");
+    }
+    if (movement != movement_radius_ || allowance != allowance_ns_) {
+      // Start the newly configured progress window without clearing a latched stop.
+      has_baseline_ = false;
+    }
+    movement_radius_ = movement;
+    allowance_ns_ = allowance;
     return {};
   }
 
@@ -158,6 +179,14 @@ public:
   void reset() override {has_baseline_ = false; stop_reason_ = nullptr;}
 
 private:
+  static bool valid_movement(double value) {return std::isfinite(value) && value > 0.0;}
+
+  static bool valid_allowance(double seconds)
+  {
+    const auto ns = static_cast<long double>(seconds) * 1e9L;
+    return std::isfinite(seconds) && ns >= 1.0L && ns <= std::numeric_limits<std::uint64_t>::max();
+  }
+
   rpp_interfaces::FieldLayout state_, reference_;
   std::array<double, 3> baseline_{};
   std::size_t dimensions_ = 2;

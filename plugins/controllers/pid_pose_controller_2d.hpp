@@ -10,9 +10,9 @@ public:
 
   using ParameterDescription = rpp::params::ParameterDescription;
   RPP_PARAMETERS(
-    ParameterDescription::create<PidParameters>("pid_x"),
-    ParameterDescription::create<PidParameters>("pid_y"),
-    ParameterDescription::create<PidParameters>("pid_n"),
+    ParameterDescription::create<PidParameters>("pid_x", {}, false),
+    ParameterDescription::create<PidParameters>("pid_y", {}, false),
+    ParameterDescription::create<PidParameters>("pid_n", {}, false),
     ParameterDescription::create<std::string>("frame_id", "map"),
     ParameterDescription::create<std::string>("child_frame_id", "base_link"),
     ParameterDescription::create<std::string>("resource", "base")

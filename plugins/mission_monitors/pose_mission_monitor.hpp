@@ -30,9 +30,9 @@ public:
     ParameterDescription::create<std::string>("frame_id", "map"),
     ParameterDescription::create<std::string>("child_frame_id", "base_link"),
     ParameterDescription::create<std::int64_t>("dimensions", 2),
-    ParameterDescription::create<double>("position_tolerance", 0.25),
-    ParameterDescription::create<double>("orientation_tolerance", 0.25),
-    ParameterDescription::create<double>("dwell_time_sec", 0.0),
+    ParameterDescription::create<double>("position_tolerance", 0.25, false),
+    ParameterDescription::create<double>("orientation_tolerance", 0.25, false),
+    ParameterDescription::create<double>("dwell_time_sec", 0.0, false),
     ParameterDescription::create<double>("max_linear_speed", -1.0),
     ParameterDescription::create<double>("max_angular_speed", -1.0)
   )
@@ -53,10 +53,7 @@ public:
     const double angular_speed = context.get_parameter<double>("max_angular_speed");
     if (resource.empty() || frame.empty() || child.empty() ||
       (dimensions != 2 && dimensions != 3) ||
-      !std::isfinite(position) || position < 0.0 || !std::isfinite(orientation) ||
-      orientation < 0.0 ||
-      !std::isfinite(dwell) || dwell < 0.0 ||
-      static_cast<long double>(dwell) * 1e9L > std::numeric_limits<std::uint64_t>::max() ||
+      !valid_tolerance(position) || !valid_tolerance(orientation) || !valid_dwell(dwell) ||
       !valid_speed_limit(linear_speed) || !valid_speed_limit(angular_speed))
     {
       return rpp::CallbackResult::failure(
@@ -106,6 +103,35 @@ public:
     max_angular_speed_ = angular_speed;
     configured_ = true;
     reset();
+    return {};
+  }
+
+  rpp::CallbackResult on_override_parameters(const rpp::params::Parameters & changes) override
+  {
+    const auto position = changes.contains("position_tolerance") ?
+      changes.get<double>("position_tolerance") : position_tolerance_;
+    const auto orientation = changes.contains("orientation_tolerance") ?
+      changes.get<double>("orientation_tolerance") : orientation_tolerance_;
+    auto dwell = dwell_ns_;
+    if (changes.contains("dwell_time_sec")) {
+      const auto seconds = changes.get<double>("dwell_time_sec");
+      if (!valid_dwell(seconds)) {
+        return rpp::CallbackResult::failure("dwell_time_sec must be finite and nonnegative");
+      }
+      dwell = static_cast<std::uint64_t>(static_cast<long double>(seconds) * 1e9L);
+    }
+    if (!valid_tolerance(position) || !valid_tolerance(orientation)) {
+      return rpp::CallbackResult::failure("Pose tolerances must be finite and nonnegative");
+    }
+    if (position != position_tolerance_ || orientation != orientation_tolerance_ ||
+      dwell != dwell_ns_)
+    {
+      // Time accumulated under the previous tolerances does not count towards the new dwell.
+      arriving_ = false;
+    }
+    position_tolerance_ = position;
+    orientation_tolerance_ = orientation;
+    dwell_ns_ = dwell;
     return {};
   }
 
@@ -208,6 +234,14 @@ public:
   void reset() override {has_time_ = arriving_ = has_goal_ = false;}
 
 private:
+  static bool valid_tolerance(double value) {return std::isfinite(value) && value >= 0.0;}
+
+  static bool valid_dwell(double seconds)
+  {
+    return valid_tolerance(seconds) &&
+           static_cast<long double>(seconds) * 1e9L <= std::numeric_limits<std::uint64_t>::max();
+  }
+
   static bool valid_speed_limit(double value)
   {
     return std::isfinite(value) && (value >= 0.0 || value == -1.0);

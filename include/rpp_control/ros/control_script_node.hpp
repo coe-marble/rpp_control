@@ -76,6 +76,12 @@ class ControlScriptNode final : public rclcpp::Node
     std::uint64_t reset_revision = 0;
   };
 
+  struct MetricsFrame
+  {
+    builtin_interfaces::msg::Time stamp;
+    RuntimeMetrics::Values values;
+  };
+
   struct OutputLayout
   {
     ScriptGraph description;
@@ -152,7 +158,7 @@ private:
 
   void run_tick_loop(ControlScript & script, WorkerBindings & bindings);
 
-  void queue_control_tick(
+  std::uint8_t queue_control_tick(
     ControlScript & script, WorkerBindings & bindings, const Inputs & input,
     const rclcpp::Time & ros_time, const time_helpers::TickTiming & tick_timing);
 
@@ -197,6 +203,7 @@ private:
   rpp::List<double> incoming_state_;
   std::shared_ptr<const OutputLayout> layout_;
   Output pending_output_, publishing_output_;
+  std::optional<MetricsFrame> pending_metrics_;
   bool output_pending_ = false;
   // A ready route set always has a constructed script and a committed layout.
   bool routes_ready_ = false;
@@ -219,6 +226,9 @@ private:
   std::vector<Sample> command_samples_;
   rclcpp::Publisher<ScriptGraph>::SharedPtr layout_publisher_;
   rclcpp::Publisher<Sample>::SharedPtr command_publisher_;
+  rclcpp::Publisher<Sample>::SharedPtr metrics_publisher_;
+  Sample metrics_sample_;
+  std::unique_ptr<RuntimeMetrics> runtime_metrics_;
   rclcpp::Publisher<Status>::SharedPtr status_publisher_;
   rclcpp::Publisher<MonitorStatuses>::SharedPtr mission_monitor_publisher_;
   MonitorStatuses mission_monitor_message_;

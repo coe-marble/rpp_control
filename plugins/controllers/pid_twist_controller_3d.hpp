@@ -10,12 +10,12 @@ public:
 
   using ParameterDescription = rpp::params::ParameterDescription;
   RPP_PARAMETERS(
-    ParameterDescription::create<PidParameters>("pid_x"),
-    ParameterDescription::create<PidParameters>("pid_y"),
-    ParameterDescription::create<PidParameters>("pid_z"),
-    ParameterDescription::create<PidParameters>("pid_k"),
-    ParameterDescription::create<PidParameters>("pid_m"),
-    ParameterDescription::create<PidParameters>("pid_n"),
+    ParameterDescription::create<PidParameters>("pid_x", {}, false),
+    ParameterDescription::create<PidParameters>("pid_y", {}, false),
+    ParameterDescription::create<PidParameters>("pid_z", {}, false),
+    ParameterDescription::create<PidParameters>("pid_k", {}, false),
+    ParameterDescription::create<PidParameters>("pid_m", {}, false),
+    ParameterDescription::create<PidParameters>("pid_n", {}, false),
     ParameterDescription::create<std::string>("frame_id", "base_link"),
     ParameterDescription::create<std::string>("resource", "base"),
     ParameterDescription::create<bool>("scale_normalized_output", false),

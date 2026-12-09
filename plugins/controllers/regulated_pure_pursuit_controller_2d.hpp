@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 class RegulatedPurePursuitController2D final : public rpp_interfaces::ControlLaw
@@ -30,29 +31,29 @@ public:
     ParameterDescription::create<std::string>("frame_id", "map"),
     ParameterDescription::create<std::string>("child_frame_id", "base_link"),
     ParameterDescription::create<std::int64_t>("path_capacity", 256),
-    ParameterDescription::create<double>("desired_linear_vel", 1.0),
-    ParameterDescription::create<double>("lookahead_dist", 1.0),
-    ParameterDescription::create<double>("min_lookahead_dist", 0.3),
-    ParameterDescription::create<double>("max_lookahead_dist", 2.0),
-    ParameterDescription::create<double>("lookahead_time", 1.5),
-    ParameterDescription::create<bool>("use_velocity_scaled_lookahead_dist", true),
-    ParameterDescription::create<bool>("use_fixed_curvature_lookahead", false),
-    ParameterDescription::create<double>("curvature_lookahead_dist", 1.0),
-    ParameterDescription::create<bool>("interpolate_curvature_after_goal", false),
-    ParameterDescription::create<double>("regulated_linear_scaling_min_radius", 1.0),
-    ParameterDescription::create<double>("regulated_linear_scaling_min_speed", 0.1),
-    ParameterDescription::create<double>("approach_velocity_scaling_dist", 1.0),
-    ParameterDescription::create<double>("min_approach_linear_velocity", 0.05),
+    ParameterDescription::create<double>("desired_linear_vel", 1.0, false),
+    ParameterDescription::create<double>("lookahead_dist", 1.0, false),
+    ParameterDescription::create<double>("min_lookahead_dist", 0.3, false),
+    ParameterDescription::create<double>("max_lookahead_dist", 2.0, false),
+    ParameterDescription::create<double>("lookahead_time", 1.5, false),
+    ParameterDescription::create<bool>("use_velocity_scaled_lookahead_dist", true, false),
+    ParameterDescription::create<bool>("use_fixed_curvature_lookahead", false, false),
+    ParameterDescription::create<double>("curvature_lookahead_dist", 1.0, false),
+    ParameterDescription::create<bool>("interpolate_curvature_after_goal", false, false),
+    ParameterDescription::create<double>("regulated_linear_scaling_min_radius", 1.0, false),
+    ParameterDescription::create<double>("regulated_linear_scaling_min_speed", 0.1, false),
+    ParameterDescription::create<double>("approach_velocity_scaling_dist", 1.0, false),
+    ParameterDescription::create<double>("min_approach_linear_velocity", 0.05, false),
     ParameterDescription::create<double>("max_linear_accel", 1.0),
     ParameterDescription::create<double>("max_linear_decel", 1.0),
     ParameterDescription::create<double>("max_angular_vel", 1.0),
     ParameterDescription::create<double>("max_angular_accel", 2.0),
     ParameterDescription::create<double>("max_angular_decel", 2.0),
-    ParameterDescription::create<bool>("use_rotate_to_heading", true),
-    ParameterDescription::create<double>("rotate_to_heading_min_angle", 0.7853981633974483),
-    ParameterDescription::create<double>("rotate_to_heading_angular_vel", 1.0),
-    ParameterDescription::create<double>("goal_position_distance", 0.05),
-    ParameterDescription::create<double>("heading_deadband", 0.05)
+    ParameterDescription::create<bool>("use_rotate_to_heading", true, false),
+    ParameterDescription::create<double>("rotate_to_heading_min_angle", 0.7853981633974483, false),
+    ParameterDescription::create<double>("rotate_to_heading_angular_vel", 1.0, false),
+    ParameterDescription::create<double>("goal_position_distance", 0.05, false),
+    ParameterDescription::create<double>("heading_deadband", 0.05, false)
   )
 
   rpp::CallbackResult on_configure(const rpp::ComponentContext & context) override
@@ -70,7 +71,10 @@ public:
       return rpp::CallbackResult::failure(
         "Provide nonempty resource/frames and path_capacity in [2,512]");
     }
-    auto parameters = read_parameters(context);
+    const auto read = [&](const char * name, auto & value) {
+        value = context.get_parameter<std::remove_reference_t<decltype(value)>>(name);
+      };
+    const auto parameters = read_parameters({}, read);
     try {
       parameters.validate();
     } catch (const std::invalid_argument & error) {
@@ -98,6 +102,22 @@ public:
     pursuit_ = rpp_control::RegulatedPurePursuit(parameters);
     reset();
     configured_ = true;
+    return {};
+  }
+
+  rpp::CallbackResult on_override_parameters(const rpp::params::Parameters & changes) override
+  {
+    const auto candidate = read_parameters(
+      pursuit_.parameters(), [&](const char * name, auto & value) {
+        if (changes.contains(name)) {
+          value = changes.get<std::remove_reference_t<decltype(value)>>(name);
+        }
+      });
+    try {
+      pursuit_ = rpp_control::RegulatedPurePursuit(candidate);
+    } catch (const std::invalid_argument & error) {
+      return rpp::CallbackResult::failure(error.what());
+    }
     return {};
   }
 
@@ -181,41 +201,32 @@ public:
   void reset() override {has_time_ = false;}
 
 private:
-  static rpp_control::PurePursuitParameters read_parameters(const rpp::ComponentContext & context)
+  static rpp_control::PurePursuitParameters read_parameters(
+    rpp_control::PurePursuitParameters parameters, const auto & read)
   {
-    rpp_control::PurePursuitParameters parameters;
-    parameters.desired_linear_vel = context.get_parameter<double>("desired_linear_vel");
-    parameters.lookahead_dist = context.get_parameter<double>("lookahead_dist");
-    parameters.min_lookahead_dist = context.get_parameter<double>("min_lookahead_dist");
-    parameters.max_lookahead_dist = context.get_parameter<double>("max_lookahead_dist");
-    parameters.lookahead_time = context.get_parameter<double>("lookahead_time");
-    parameters.use_velocity_scaled_lookahead_dist =
-      context.get_parameter<bool>("use_velocity_scaled_lookahead_dist");
-    parameters.use_fixed_curvature_lookahead =
-      context.get_parameter<bool>("use_fixed_curvature_lookahead");
-    parameters.curvature_lookahead_dist = context.get_parameter<double>("curvature_lookahead_dist");
-    parameters.interpolate_curvature_after_goal =
-      context.get_parameter<bool>("interpolate_curvature_after_goal");
-    parameters.regulated_linear_scaling_min_radius =
-      context.get_parameter<double>("regulated_linear_scaling_min_radius");
-    parameters.regulated_linear_scaling_min_speed =
-      context.get_parameter<double>("regulated_linear_scaling_min_speed");
-    parameters.approach_velocity_scaling_dist =
-      context.get_parameter<double>("approach_velocity_scaling_dist");
-    parameters.min_approach_linear_velocity =
-      context.get_parameter<double>("min_approach_linear_velocity");
-    parameters.max_linear_accel = context.get_parameter<double>("max_linear_accel");
-    parameters.max_linear_decel = context.get_parameter<double>("max_linear_decel");
-    parameters.max_angular_vel = context.get_parameter<double>("max_angular_vel");
-    parameters.max_angular_accel = context.get_parameter<double>("max_angular_accel");
-    parameters.max_angular_decel = context.get_parameter<double>("max_angular_decel");
-    parameters.use_rotate_to_heading = context.get_parameter<bool>("use_rotate_to_heading");
-    parameters.rotate_to_heading_min_angle =
-      context.get_parameter<double>("rotate_to_heading_min_angle");
-    parameters.rotate_to_heading_angular_vel =
-      context.get_parameter<double>("rotate_to_heading_angular_vel");
-    parameters.goal_position_distance = context.get_parameter<double>("goal_position_distance");
-    parameters.heading_deadband = context.get_parameter<double>("heading_deadband");
+    read("desired_linear_vel", parameters.desired_linear_vel);
+    read("lookahead_dist", parameters.lookahead_dist);
+    read("min_lookahead_dist", parameters.min_lookahead_dist);
+    read("max_lookahead_dist", parameters.max_lookahead_dist);
+    read("lookahead_time", parameters.lookahead_time);
+    read("use_velocity_scaled_lookahead_dist", parameters.use_velocity_scaled_lookahead_dist);
+    read("use_fixed_curvature_lookahead", parameters.use_fixed_curvature_lookahead);
+    read("curvature_lookahead_dist", parameters.curvature_lookahead_dist);
+    read("interpolate_curvature_after_goal", parameters.interpolate_curvature_after_goal);
+    read("regulated_linear_scaling_min_radius", parameters.regulated_linear_scaling_min_radius);
+    read("regulated_linear_scaling_min_speed", parameters.regulated_linear_scaling_min_speed);
+    read("approach_velocity_scaling_dist", parameters.approach_velocity_scaling_dist);
+    read("min_approach_linear_velocity", parameters.min_approach_linear_velocity);
+    read("max_linear_accel", parameters.max_linear_accel);
+    read("max_linear_decel", parameters.max_linear_decel);
+    read("max_angular_vel", parameters.max_angular_vel);
+    read("max_angular_accel", parameters.max_angular_accel);
+    read("max_angular_decel", parameters.max_angular_decel);
+    read("use_rotate_to_heading", parameters.use_rotate_to_heading);
+    read("rotate_to_heading_min_angle", parameters.rotate_to_heading_min_angle);
+    read("rotate_to_heading_angular_vel", parameters.rotate_to_heading_angular_vel);
+    read("goal_position_distance", parameters.goal_position_distance);
+    read("heading_deadband", parameters.heading_deadband);
     return parameters;
   }
 

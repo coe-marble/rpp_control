@@ -96,6 +96,8 @@ public:
   : parameters_(parameters)
   {parameters_.validate();}
 
+  const PurePursuitParameters & parameters() const noexcept {return parameters_;}
+
   template<class State, class Reference>
   Command compute(
     const State & state, const Reference & reference, const PlanarPathLayout & layout,

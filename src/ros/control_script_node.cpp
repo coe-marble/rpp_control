@@ -1,9 +1,37 @@
 #include <rpp_control/ros/control_script_node.hpp>
+#include <rpp_ros_interfaces/msg/numeric_field.hpp>
+
+#include <array>
+#include <fstream>
 
 namespace rpp_control
 {
 namespace helpers = node_helpers;
 namespace timing = time_helpers;
+namespace
+{
+constexpr char metrics_name[] = "runtime_metrics";
+constexpr std::array<const char *, 3> memory_fields{
+  "process_memory_available", "process_rss_mib", "process_peak_rss_mib"};
+
+std::array<double, memory_fields.size()> process_memory()
+{
+  // Read once per exported sample on the executor. These are process-wide RSS values.
+  std::ifstream status("/proc/self/status");
+  std::string key;
+  std::optional<double> resident, peak;
+  while (status >> key) {
+    if (key == "VmRSS:" || key == "VmHWM:") {
+      double kib;
+      if (!(status >> kib)) {break;}
+      (key == "VmRSS:" ? resident : peak) = kib / 1024.0;
+      if (resident && peak) {return {1.0, *resident, *peak};}
+    }
+    status.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+  }
+  return {};
+}
+}  // namespace
 
 ControlScriptNode::ControlScriptNode(
   HandoverStateFactory make_handover_state, NavigationFactory make_navigation)
@@ -48,6 +76,15 @@ ControlScriptNode::ControlScriptNode(
   status_publisher_ = create_publisher<Status>(runtime_interface("status"), rclcpp::QoS(1));
   mission_monitor_publisher_ = create_publisher<MonitorStatuses>(
     runtime_interface("mission_monitors"), rclcpp::QoS(1).durability_volatile());
+  if (helpers::declare_startup_parameter<bool>(
+      *this, "benchmark.enabled", false, "Collect control timing and publish benchmark metrics."))
+  {
+    runtime_metrics_ = std::make_unique<RuntimeMetrics>();
+    metrics_publisher_ = create_publisher<Sample>(
+      runtime_interface(metrics_name), rclcpp::QoS(1).transient_local());
+    metrics_sample_.interface_name = metrics_name;
+    metrics_sample_.values.resize(RuntimeMetrics::Values{}.size() + memory_fields.size());
+  }
 
   enable_service_ = create_service<SetBool>(runtime_interface("enable"),
       [this](const SetBool::Request::SharedPtr request, SetBool::Response::SharedPtr response) {
@@ -465,8 +502,10 @@ void ControlScriptNode::run_tick_loop(ControlScript & script, WorkerBindings & b
 {
   timing::TickClock tick_clock(tick_interval_, bindings.route_revision);
   auto next_tick = Clock::now();
+  auto next_metrics = next_tick;
   while (wait_for_tick(next_tick)) {
     std::lock_guard<std::mutex> tick_lock(control_tick_mutex_);
+    const auto deadline = next_tick;
     const auto tick_start = Clock::now();
     next_tick = timing::next_tick_deadline(next_tick, tick_start, tick_interval_);
 
@@ -477,13 +516,27 @@ void ControlScriptNode::run_tick_loop(ControlScript & script, WorkerBindings & b
     if (!input) {
       break;
     }
-    if (bindings.ready) {
-      queue_control_tick(script, bindings, *input, ros_time, tick_timing);
+    if (!bindings.ready) {continue;}
+    const auto state = queue_control_tick(script, bindings, *input, ros_time, tick_timing);
+    if (!runtime_metrics_) {continue;}
+
+    const auto finish = Clock::now();
+    runtime_metrics_->record_tick(
+      deadline, tick_start, finish, tick_interval_, state == Status::FAULT);
+    if (finish < next_metrics || !tick_timing.time_ns) {continue;}
+    const auto stamp = timing::stamp_from_ns(*tick_timing.time_ns);
+    if (!stamp) {continue;}
+    const auto values = runtime_metrics_->values(tick_interval_);
+    // Telemetry never waits for the executor or publishes from the worker.
+    std::unique_lock<std::mutex> lock(mailbox_mutex_, std::try_to_lock);
+    if (lock.owns_lock()) {
+      pending_metrics_ = MetricsFrame{*stamp, values};
+      next_metrics = finish + std::chrono::seconds(1);
     }
   }
 }
 
-void ControlScriptNode::queue_control_tick(
+std::uint8_t ControlScriptNode::queue_control_tick(
   ControlScript & script, WorkerBindings & bindings, const Inputs & input,
   const rclcpp::Time & ros_time, const timing::TickTiming & tick_timing)
 {
@@ -511,7 +564,8 @@ void ControlScriptNode::queue_control_tick(
       output.status = helpers::make_status(Status::FAULT, Status::STAGE_WRITE, sink_status);
     }
   }
-  bindings.running = output.status.state == Status::RUNNING;
+  const auto state = output.status.state;
+  bindings.running = state == Status::RUNNING;
 
   output.status.stamp = ros_time;
   for (std::size_t index = 0; index < output.actuator_values.size(); ++index) {
@@ -522,6 +576,7 @@ void ControlScriptNode::queue_control_tick(
   std::lock_guard<std::mutex> lock(mailbox_mutex_);
   std::swap(output, pending_output_);
   output_pending_ = true;
+  return state;
 }
 
 void ControlScriptNode::log_control_transition(const Status & previous, const Status & current)
@@ -684,6 +739,22 @@ void ControlScriptNode::accept_routes(
   layout->description.revision = bindings.route_revision + 1;
   using Port = helpers::NumericPort;
   helpers::GraphWriter graph(layout->description);
+  if (metrics_publisher_) {
+    auto & port = graph.port(
+      "", metrics_name, metrics_name, Port::DIRECTION_OUTPUT, {},
+      metrics_publisher_->get_topic_name(), "rpp_ros_interfaces/msg/NumericSample");
+    port.role = "Runtime metrics";
+    // The ROS schema has no time or count quantity. Units are in the field names.
+    auto names = RuntimeMetrics::field_names();
+    names.insert(names.end(), memory_fields.begin(), memory_fields.end());
+    for (auto & name : names) {
+      auto & field = port.layout.fields.emplace_back();
+      field.name = std::move(name);
+      field.coordinate_kind = rpp_ros_interfaces::msg::NumericField::COORDINATE_EUCLIDEAN;
+      field.offset = port.layout.value_count++;
+      field.width = 1;
+    }
+  }
   const auto & context = runtime.get_context();
   rpp_ros2::add_script_components(layout->description, context,
     [&](const auto & component, const auto & entry) {
@@ -810,7 +881,7 @@ ControlScriptNode::Status ControlScriptNode::control_tick(
     script.reset();
     return helpers::make_status(Status::FAULT, Status::STAGE_SAMPLE, read_status);
   }
-  const auto result = script.step(ros_time, timing::nanoseconds(dt));
+  const auto result = script.step(ros_time, timing::nanoseconds(dt), runtime_metrics_.get());
   signals_dispatched = true;
   if (!result.success()) {
     return helpers::make_status(
@@ -844,6 +915,7 @@ void ControlScriptNode::publish_latest_output()
       overdue_generator.c_str());
   }
   std::shared_ptr<const OutputLayout> layout;
+  std::optional<MetricsFrame> metrics;
   std::uint64_t reset_revision;
   bool enabled;
   bool routes_unavailable;
@@ -873,6 +945,7 @@ void ControlScriptNode::publish_latest_output()
       output_pending_ = false;
       have_output_ = true;
     }
+    metrics.swap(pending_metrics_);
   }
 
   if (layout_changed) {
@@ -921,6 +994,14 @@ void ControlScriptNode::publish_latest_output()
   last_published_status_ = output.status;
   status_publisher_->publish(output.status);
   publish_mission_monitors();
+  if (metrics) {
+    metrics_sample_.stamp = metrics->stamp;
+    const auto tail = std::copy(
+      metrics->values.begin(), metrics->values.end(), metrics_sample_.values.begin());
+    const auto memory = process_memory();
+    std::copy(memory.begin(), memory.end(), tail);
+    metrics_publisher_->publish(metrics_sample_);
+  }
 
   // Deliver the safe frame for a pending reset before management callbacks can block.
   process_runtime_requests();

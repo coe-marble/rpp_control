@@ -4,7 +4,8 @@
 namespace rpp_control
 {
 template<bool Concurrent>
-auto BasicControlScript<Concurrent>::step(std::uint64_t time_ns, std::uint64_t dt_ns) -> StepResult
+auto BasicControlScript<Concurrent>::step(
+  std::uint64_t time_ns, std::uint64_t dt_ns, RuntimeMetrics * metrics) -> StepResult
 {
   if (!configured_ || !state_source_active()) {
     reset();
@@ -25,10 +26,15 @@ auto BasicControlScript<Concurrent>::step(std::uint64_t time_ns, std::uint64_t d
   }
 
   // Run every stage so a failed branch does not suppress independent actuator outputs.
+  RuntimeMetrics::StepTimer timing(metrics);
   const auto reference_status = sample_unchecked(time_ns);
+  timing.finish(RuntimeMetrics::Operation::Reference);
   const auto control_status = compute_unchecked(time_ns, dt_ns);
+  timing.finish(RuntimeMetrics::Operation::Compute);
   const auto mapping_status = command_map_unchecked(dt_ns);
+  timing.finish(RuntimeMetrics::Operation::Map);
   const auto sink_status = write_signals_unchecked(time_ns);
+  timing.finish(RuntimeMetrics::Operation::Write);
 
   if (!control_success(reference_status)) {
     return {StepStage::Sample, reference_status};

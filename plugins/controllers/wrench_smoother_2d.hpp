@@ -28,11 +28,11 @@ public:
     ParameterDescription::create<std::string>("resource", "base"),
     ParameterDescription::create<std::string>("input_force_field", ""),
     ParameterDescription::create<std::string>("input_moment_field", ""),
-    ParameterDescription::create<bool>("enable_x", true),
-    ParameterDescription::create<bool>("enable_y", true),
-    ParameterDescription::create<bool>("enable_yaw", true),
+    ParameterDescription::create<bool>("enable_x", true, false),
+    ParameterDescription::create<bool>("enable_y", true, false),
+    ParameterDescription::create<bool>("enable_yaw", true, false),
     ParameterDescription::create<std::vector<double>>("max_wrench_rate",
-    std::vector<double>{0.0, 0.0, 0.0})
+    std::vector<double>{0.0, 0.0, 0.0}, false)
   )
 
   rpp::CallbackResult on_configure(const rpp::ComponentContext & context) override
@@ -45,11 +45,7 @@ public:
     const auto force = context.get_parameter<std::string>("input_force_field");
     const auto moment = context.get_parameter<std::string>("input_moment_field");
     const auto rates = context.get_parameter<std::vector<double>>("max_wrench_rate");
-    if (frame.empty() || resource.empty() || rates.size() != 3 ||
-      !std::all_of(rates.begin(), rates.end(), [](double rate) {
-        return std::isfinite(rate) && rate >= 0.0;
-                                                                                                          }))
-    {
+    if (frame.empty() || resource.empty() || !valid_rates(rates)) {
       return rpp::CallbackResult::failure(
         "Wrench frame/resource must be nonempty; rates must contain three finite nonnegative values");
     }
@@ -71,6 +67,26 @@ public:
     std::copy(rates.begin(), rates.end(), rates_.begin());
     outputs_.prepare(3);
     configured_ = true;
+    return {};
+  }
+
+  rpp::CallbackResult on_override_parameters(const rpp::params::Parameters & changes) override
+  {
+    auto enabled = enabled_;
+    auto rates = rates_;
+    if (changes.contains("enable_x")) {enabled[0] = changes.get<bool>("enable_x");}
+    if (changes.contains("enable_y")) {enabled[1] = changes.get<bool>("enable_y");}
+    if (changes.contains("enable_yaw")) {enabled[2] = changes.get<bool>("enable_yaw");}
+    if (changes.contains("max_wrench_rate")) {
+      const auto requested = changes.get<std::vector<double>>("max_wrench_rate");
+      if (!valid_rates(requested)) {
+        return rpp::CallbackResult::failure(
+          "max_wrench_rate must contain three finite nonnegative values");
+      }
+      std::copy(requested.begin(), requested.end(), rates.begin());
+    }
+    enabled_ = enabled;
+    rates_ = rates;
     return {};
   }
 
@@ -145,6 +161,14 @@ public:
   void reset() override {}
 
 private:
+  static bool valid_rates(const std::vector<double> & rates)
+  {
+    const auto valid_rate = [](double rate) {
+        return std::isfinite(rate) && rate >= 0.0;
+      };
+    return rates.size() == 3 && std::all_of(rates.begin(), rates.end(), valid_rate);
+  }
+
   Result failure(std::uint8_t code) const {return {outputs_.empty(), code};}
   rpp_interfaces::FieldLayout wrench_, commands_;
   rpp_control::NumericOutputPool outputs_;

@@ -13,6 +13,7 @@
 #include <rpp_control/auxiliary_state.hpp>
 #include <rpp_control/control_auxiliary_state.hpp>
 #include <rpp_control/mission_supervision.hpp>
+#include <rpp_control/runtime_metrics.hpp>
 #include <rpp_control/detail/control_bindings.hpp>
 #include <rpp_control/detail/signal_sink_input.hpp>
 #include <rpp_control/detail/field_values.hpp>
@@ -225,7 +226,8 @@ public:
   typename MissionSupervision<Concurrent>::Evaluation supervise_mission(std::uint64_t time_ns);
 
   // Numeric execution and resets.
-  StepResult step(std::uint64_t time_ns, std::uint64_t dt_ns);
+  StepResult step(
+    std::uint64_t time_ns, std::uint64_t dt_ns, RuntimeMetrics * metrics = nullptr);
 
   std::uint8_t sample(std::uint64_t time_ns);
 

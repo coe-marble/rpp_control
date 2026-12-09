@@ -91,6 +91,37 @@ for the node's lifetime. Compatible internal field reordering uses prepared maps
 to preserve the advertised order. Conflicting redefinitions are rejected.
 Goal submission ordering is tracked per generator instance.
 
+## Runtime benchmarks
+
+Set the startup ROS parameter `benchmark.enabled` to `true`, or pass
+`benchmark_enabled:=true` to `control_script.launch.py`. The default is
+`false`. The same control script and plugins run in either case.
+
+The script advertises `runtime_metrics` under **Outputs** in Vizanti's Layout
+Inspector. Select that port to see live values, or record the
+`<runtime-prefix>/runtime_metrics` ROS topic with rosbag for a benchmark.
+The topic publishes a retained `rpp_ros_interfaces/msg/NumericSample` about
+once a second, with `interface_name = runtime_metrics`. Timing and counts
+accumulate from node startup. Restart the node to begin a fresh run.
+
+- `tick` measures worker execution through output handoff. It includes ticks
+  that submit safe output while disabled or waiting. `tick_interval` measures
+  start-to-start spacing and `scheduling_delay` measures how late the worker
+  started relative to its scheduled time.
+- `control_step` measures reference sampling, control computation, actuator
+  mapping and signal writes together. Those stages also have individual
+  timings. Their counts reflect calls that reached the numeric stages.
+- `control_step_cpu` measures CPU time on the control worker for the same
+  stages. Its sample count remains zero if the thread CPU clock is unavailable.
+- `process_rss_mib` and `process_peak_rss_mib` report resident memory for the
+  whole control process in MiB on Linux. Read them when
+  `process_memory_available` is one.
+- Each timing reports sample count, mean, the histogram's upper estimate of
+  p99, and maximum. Time values use milliseconds.
+- `tick_budget_overruns` counts execution times longer than one configured
+  tick period. `deadline_misses` also includes scheduling delay before
+  execution. `fault_ticks` counts worker ticks that returned a fault.
+
 ## Reference ownership
 
 Call `request_external_reference` with the name of an advertised `goal` interface
@@ -427,6 +458,23 @@ use per-value reference validity to handle expired targets.
 estimate. The script applies actuator and application limits, then calls
 `feedbackMap()` with the limited actuator values. Successful feedback is routed
 to the corresponding controller on the next tick for anti-windup.
+
+### Live plugin tuning
+
+The four PID controllers accept complete per-axis PID parameter groups and keep
+their accumulated history when those groups change. Regulated pure pursuit
+accepts speed targets, lookahead and regulation settings, heading behavior, and
+goal tolerances. The configured acceleration and angular-speed limits are
+startup settings.
+
+The wrench smoother accepts axis enable flags and three finite nonnegative
+wrench rates. The waterjet allocator accepts yaw priority. The pose monitor
+accepts finite nonnegative tolerances and dwell time, and the progress monitor
+accepts a positive movement radius and time allowance. The interpolating
+reference segment duration and the planar path reference search distance and
+path length are startup settings.
+
+The slot manager logs accepted parameter values and the component instance.
 
 ## Goals and lifecycle
 

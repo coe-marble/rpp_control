@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace rpp_control
@@ -30,6 +31,26 @@ public:
   using PidParameters = PIDParameters;
   using Result = std::tuple<rpp::ListConst<double>, std::uint8_t>;
   static_assert(N > 0 && N <= rpp_interfaces::FieldLayout::max_width);
+
+  rpp::CallbackResult on_override_parameters(const rpp::params::Parameters & changes) final
+  {
+    auto candidate = pids_;
+    for (const auto & [name, value] : changes.as_map()) {
+      const auto axis = std::find(pid_names_.begin(), pid_names_.end(), name);
+      if (axis == pid_names_.end()) {
+        return rpp::CallbackResult::failure("Unknown PID tuning parameter '" + name + "'");
+      }
+      try {
+        candidate[static_cast<std::size_t>(axis - pid_names_.begin())]
+        .set_parameters(value.get<PidParameters>());
+      } catch (const std::invalid_argument & error) {
+        return rpp::CallbackResult::failure(name + ": " + error.what());
+      }
+    }
+    // Keep controller history and commit only after validating every axis in the batch.
+    pids_ = std::move(candidate);
+    return {};
+  }
 
   ControlLawDesc::Const getDesc() final
   {
@@ -331,6 +352,15 @@ protected:
   }
 
 private:
+  static_assert(N == 3 || N == 6);
+  static constexpr auto pid_names_ = [] {
+      if constexpr (N == 3) {
+        return std::array<std::string_view, N>{"pid_x", "pid_y", "pid_n"};
+      } else {
+        return std::array<std::string_view, N>{
+        "pid_x", "pid_y", "pid_z", "pid_k", "pid_m", "pid_n"};
+      }
+    }();
   const bool validate_compute_;
   std::shared_ptr<const rpp::RppLogger> logger_;
   std::vector<std::size_t> reference_state_route_;

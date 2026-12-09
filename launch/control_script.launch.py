@@ -28,6 +28,10 @@ def generate_launch_description() -> LaunchDescription:
         ),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('control_frequency_hz', default_value='50.0'),
+        DeclareLaunchArgument(
+            'benchmark_enabled', default_value='false',
+            description='Publish control tick and stage timing for benchmarking.',
+        ),
         DeclareLaunchArgument('state_timeout_sec', default_value='1.0'),
         DeclareLaunchArgument('expose_navigation_topics', default_value='false'),
         DeclareLaunchArgument('is_dev', default_value='false'),
@@ -61,6 +65,9 @@ def generate_launch_description() -> LaunchDescription:
                 ),
                 'control_frequency_hz': ParameterValue(
                     LaunchConfiguration('control_frequency_hz'), value_type=float
+                ),
+                'benchmark.enabled': ParameterValue(
+                    LaunchConfiguration('benchmark_enabled'), value_type=bool
                 ),
                 'state_timeout_sec': ParameterValue(
                     LaunchConfiguration('state_timeout_sec'), value_type=float

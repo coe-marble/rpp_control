@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -292,6 +293,52 @@ TEST(ControllerLifecycle, PidErrorHistoryCanBeRestoredAndRejectsNonFiniteState)
   auto invalid = exported;
   invalid.previous_derivative = std::numeric_limits<double>::quiet_NaN();
   EXPECT_THROW(restored.restore_error_info(invalid), std::invalid_argument);
+}
+
+TEST(ControllerLifecycle, ActivePidAppliesTuningAndRejectsAnInvalidBatch)
+{
+  namespace c = rpp_interfaces::contract;
+  auto runtime = build_control_runtime();
+  ASSERT_TRUE(runtime.configure().success);
+  const auto & cascade = runtime.get_context().get_subcomponent_context(
+    "controller", "CascadeController2_comp");
+  ASSERT_TRUE(cascade.activate().success);
+  const auto children = cascade.get_subcomponents();
+  const auto is_twist_stage = [](const auto & child) {
+      return child.first == "ctl0";
+    };
+  const auto twist = std::find_if(children.begin(), children.end(), is_twist_stage);
+  ASSERT_NE(twist, children.end());
+  const auto controller = twist->second->get_instance<rpp_interfaces::ControlLaw>();
+
+  using Converter = rpp::params::ParameterConverter<rpp_control::PIDParameters>;
+  rpp_control::PIDParameters tuning;
+  tuning.kp = 2.0;
+  tuning.ki = 1.0;
+  const rpp::params::Parameters accepted{{{"pid_x", Converter::to(tuning)}}};
+  ASSERT_TRUE(controller->on_override_parameters(accepted).success);
+  rpp::List<double> state, reference, previous;
+  state.resize(3);
+  reference.resize(3);
+  reference[0] = 1.0;
+  constexpr std::uint64_t interval = 1000000000;
+  {
+    const auto [output, status] = controller->compute(
+      state, reference, all_axes_enabled, all_inputs_valid, previous, false, 0, interval);
+    ASSERT_EQ(status, c::CODE_OK);
+    EXPECT_DOUBLE_EQ(output[0], 3.0);
+  }
+
+  tuning.kp = 4.0;
+  rpp_control::PIDParameters invalid;
+  invalid.output_limit = -1.0;
+  const rpp::params::Parameters rejected{{
+    {"pid_x", Converter::to(tuning)}, {"pid_y", Converter::to(invalid)}}};
+  EXPECT_FALSE(controller->on_override_parameters(rejected).success);
+  const auto [output, status] = controller->compute(
+    state, reference, all_axes_enabled, all_inputs_valid, previous, false, interval, interval);
+  ASSERT_EQ(status, c::CODE_OK);
+  EXPECT_DOUBLE_EQ(output[0], 4.0);
 }
 
 TEST(ControlAuxiliaryState, OptionalErrorAndHorizonInputsDescribeEveryStoredValue)

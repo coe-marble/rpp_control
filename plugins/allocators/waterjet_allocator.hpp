@@ -31,7 +31,7 @@ public:
         ParameterDescription::create<double>("z_cg", 0.4),
         ParameterDescription::create<double>("metacentric_height", 0.3),
         ParameterDescription::create<double>("max_safe_roll_deg", 30.0),
-        ParameterDescription::create<bool>("yaw_priority", true),
+        ParameterDescription::create<bool>("yaw_priority", true, false),
         ParameterDescription::create<std::string>("body_frame_id", "base_link"),
         ParameterDescription::create<std::string>("resource", "base"),
         ParameterDescription::create<std::string>("actuator_resource", "waterjet")
@@ -80,6 +80,12 @@ public:
     realized_outputs_ = std::move(realized_outputs);
     yaw_priority_ = yaw_priority;
     configured_ = true;
+    return {};
+  }
+
+  rpp::CallbackResult on_override_parameters(const rpp::params::Parameters & changes) override
+  {
+    if (changes.contains("yaw_priority")) {yaw_priority_ = changes.get<bool>("yaw_priority");}
     return {};
   }
 
