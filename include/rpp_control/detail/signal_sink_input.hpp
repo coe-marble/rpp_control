@@ -53,6 +53,14 @@ public:
     }
   }
 
+  template<class Visitor>
+  void visit_routes(Visitor && visitor) const
+  {
+    for (std::size_t index = 0; index < route_.size(); ++index) {
+      visitor(index, route_[index].signal, route_[index].index);
+    }
+  }
+
   rpp::ListConst<double> gather(const rpp_interfaces::SignalRouter & router)
   {
     for (std::size_t index = 0; index < route_.size(); ++index) {

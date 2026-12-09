@@ -5,13 +5,11 @@
 #include <rpp_control/ros/navigation_interface.hpp>
 #include <rpp_control/ros/reference_claims.hpp>
 
-#include <rpp_ros_interfaces/msg/control_layout.hpp>
-#include <rpp_ros_interfaces/msg/control_interface.hpp>
-#include <rpp_ros_interfaces/msg/control_script_status.hpp>
+#include <rpp_ros_interfaces/msg/control_status.hpp>
 #include <rpp_ros_interfaces/msg/mission_monitor_statuses.hpp>
 #include <rpp_ros_interfaces/msg/numeric_sample.hpp>
 #include <rpp_ros_interfaces/msg/numeric_goal.hpp>
-#include <rpp_ros_interfaces/msg/numeric_interface.hpp>
+#include <rpp_ros_interfaces/msg/script_graph.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <rpp_ros_interfaces/srv/request_external_reference.hpp>
@@ -52,9 +50,9 @@ class ControlScriptNode final : public rclcpp::Node
   using Duration = time_helpers::Duration;
   using Sample = rpp_ros_interfaces::msg::NumericSample;
   using Goal = rpp_ros_interfaces::msg::NumericGoal;
-  using Status = rpp_ros_interfaces::msg::ControlScriptStatus;
+  using Status = rpp_ros_interfaces::msg::ControlStatus;
   using MonitorStatuses = rpp_ros_interfaces::msg::MissionMonitorStatuses;
-  using ControlLayout = rpp_ros_interfaces::msg::ControlLayout;
+  using ScriptGraph = rpp_ros_interfaces::msg::ScriptGraph;
   using SetBool = std_srvs::srv::SetBool;
   using RequestReference = rpp_ros_interfaces::srv::RequestExternalReference;
   using ReleaseReference = rpp_ros_interfaces::srv::ReleaseExternalReference;
@@ -80,7 +78,7 @@ class ControlScriptNode final : public rclcpp::Node
 
   struct OutputLayout
   {
-    ControlLayout description;
+    ScriptGraph description;
     std::vector<double> safe_command;
     rpp_interfaces::FieldLayout measured_fields;
     std::vector<node_helpers::NumericInterfaceRoute> state_routes;
@@ -102,12 +100,19 @@ public:
   using ControllerDescription = rpp_schema::rpp_interfaces::ControlLawDesc::Const;
   using HandoverStateFactory =
     std::function<rpp::HandoverState(const std::type_info &, const ControllerDescription *)>;
+  using NavigationFactory =
+    std::function<std::unique_ptr<NavigationInterface>(ControlScriptNode &)>;
 
-  explicit ControlScriptNode(HandoverStateFactory make_handover_state = {});
+  explicit ControlScriptNode(
+    HandoverStateFactory make_handover_state = {},
+    NavigationFactory make_navigation =
+    [] (ControlScriptNode & node) {return std::make_unique<NavigationInterface>(node);});
 
   ~ControlScriptNode() override;
 
 private:
+  std::string runtime_interface(const std::string & name) const;
+
   void receive_sample(Sample::ConstSharedPtr sample);
 
   // Caller holds the tick and mailbox mutexes. Assemble directly into the prepared input.
@@ -133,7 +138,7 @@ private:
 
   std::optional<Inputs> read_tick_inputs(bool clock_moved_backwards);
 
-  void start_control(bool expose_navigation_interface);
+  void start_control(const NavigationFactory & make_navigation);
 
   Runtime build_runtime();
 
@@ -176,7 +181,8 @@ private:
 
   void process_runtime_requests();
 
-  const std::string workspace_, script_library_, script_name_;
+  const std::string workspace_, script_library_, script_name_, script_configuration_;
+  const rpp::ScriptRuntimeSettings runtime_settings_;
   const bool is_dev_;
   const Duration tick_interval_, state_timeout_, max_control_dt_;
   const std::vector<double> safe_actuator_values_;
@@ -203,7 +209,7 @@ private:
 
   rclcpp::Subscription<Sample>::SharedPtr state_subscription_;
   rclcpp::Subscription<Goal>::SharedPtr goal_subscription_;
-  std::optional<NavigationInterface> navigation_interface_;
+  std::unique_ptr<NavigationInterface> navigation_interface_;
   ReferenceClaims reference_claims_;
   std::map<std::string, std::vector<std::uint64_t>> goal_stamps_;
   std::map<std::string, Sample::ConstSharedPtr> received_states_;
@@ -211,7 +217,7 @@ private:
     command_interface_definitions_;
   std::map<std::string, rpp_interfaces::FieldLayout> goal_interface_definitions_;
   std::vector<Sample> command_samples_;
-  rclcpp::Publisher<ControlLayout>::SharedPtr layout_publisher_;
+  rclcpp::Publisher<ScriptGraph>::SharedPtr layout_publisher_;
   rclcpp::Publisher<Sample>::SharedPtr command_publisher_;
   rclcpp::Publisher<Status>::SharedPtr status_publisher_;
   rclcpp::Publisher<MonitorStatuses>::SharedPtr mission_monitor_publisher_;

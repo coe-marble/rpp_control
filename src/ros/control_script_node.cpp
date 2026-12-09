@@ -5,7 +5,8 @@ namespace rpp_control
 namespace helpers = node_helpers;
 namespace timing = time_helpers;
 
-ControlScriptNode::ControlScriptNode(HandoverStateFactory make_handover_state)
+ControlScriptNode::ControlScriptNode(
+  HandoverStateFactory make_handover_state, NavigationFactory make_navigation)
 : Node("control_script"),
   workspace_(helpers::declare_startup_parameter<std::string>(
       *this, "rpp_workspace", "", "RPP workspace directory.")),
@@ -13,6 +14,11 @@ ControlScriptNode::ControlScriptNode(HandoverStateFactory make_handover_state)
       *this, "script_library", "rpp_control", "Registered RPP script library.")),
   script_name_(helpers::declare_startup_parameter<std::string>(
       *this, "script_name", "control_script", "Registered RPP script name.")),
+  script_configuration_(helpers::declare_startup_parameter<std::string>(
+      *this, "script_configuration", "",
+      "Script configuration name. Empty uses the active configuration.")),
+  runtime_settings_(rpp::RppDataManager(rpp::RPP_HOME, workspace_).resolve_script_runtime_settings(
+      script_library_, script_name_, script_configuration_, get_namespace())),
   is_dev_(helpers::declare_startup_parameter<bool>(*this, "is_dev", false,
       "Development mode: ignore reference tokens and goal stamps; enable cmd_* topics.")),
   tick_interval_(
@@ -25,24 +31,25 @@ ControlScriptNode::ControlScriptNode(HandoverStateFactory make_handover_state)
       *this, "safe_actuator_values", {}, "Stop command in the actuator layout's field order.")),
   make_handover_state_(std::move(make_handover_state))
 {
-  if (script_library_.empty() || script_name_.empty()) {
-    throw std::invalid_argument("script_library and script_name must be set");
-  }
   timing::validate_control_periods(tick_interval_, max_control_dt_);
 
-  state_subscription_ = create_subscription<Sample>("~/state", rclcpp::QoS(10).best_effort(),
-      [this](Sample::ConstSharedPtr sample) {receive_sample(std::move(sample));});
+  state_subscription_ = create_subscription<Sample>(
+    runtime_interface("state"), rclcpp::QoS(10).best_effort(),
+    [this](Sample::ConstSharedPtr sample) {receive_sample(std::move(sample));});
   goal_subscription_ = create_subscription<Goal>(
-    "~/goal", rclcpp::QoS(10), [this](Goal::ConstSharedPtr goal) {receive_goal(*goal);});
+    runtime_interface("goal"), rclcpp::QoS(10),
+    [this](Goal::ConstSharedPtr goal) {receive_goal(*goal);});
 
-  layout_publisher_ =
-    create_publisher<ControlLayout>("~/layout", rclcpp::QoS(1).transient_local());
-  command_publisher_ = create_publisher<Sample>("~/command", rclcpp::QoS(10));
-  status_publisher_ = create_publisher<Status>("~/status", rclcpp::QoS(1));
+  const auto layout_topic = runtime_settings_.namespace_name == "/" ?
+    "/rpp_layout" : runtime_settings_.namespace_name + "/rpp_layout";
+  layout_publisher_ = create_publisher<ScriptGraph>(
+    layout_topic, rclcpp::QoS(1).transient_local());
+  command_publisher_ = create_publisher<Sample>(runtime_interface("command"), rclcpp::QoS(10));
+  status_publisher_ = create_publisher<Status>(runtime_interface("status"), rclcpp::QoS(1));
   mission_monitor_publisher_ = create_publisher<MonitorStatuses>(
-    "~/mission_monitors", rclcpp::QoS(1).durability_volatile());
+    runtime_interface("mission_monitors"), rclcpp::QoS(1).durability_volatile());
 
-  enable_service_ = create_service<SetBool>("~/enable",
+  enable_service_ = create_service<SetBool>(runtime_interface("enable"),
       [this](const SetBool::Request::SharedPtr request, SetBool::Response::SharedPtr response) {
         std::lock_guard<std::mutex> lock(mailbox_mutex_);
         if (request->data && (slot_operation_pending_ || !routes_ready_ || stop_requested_)) {
@@ -60,22 +67,24 @@ ControlScriptNode::ControlScriptNode(HandoverStateFactory make_handover_state)
         response->message = "Transition requested. See ~/status for the worker state.";
     });
 
-  request_reference_service_ = create_service<RequestReference>("request_external_reference",
-      [this](RequestReference::Request::SharedPtr request,
-      RequestReference::Response::SharedPtr response) {
-        request_reference(*request, *response);
+  request_reference_service_ = create_service<RequestReference>(
+    runtime_interface("request_external_reference"),
+    [this](RequestReference::Request::SharedPtr request,
+    RequestReference::Response::SharedPtr response) {
+      request_reference(*request, *response);
     });
-  release_reference_service_ = create_service<ReleaseReference>("release_external_reference",
-      [this](ReleaseReference::Request::SharedPtr request,
-      ReleaseReference::Response::SharedPtr response) {
-        release_reference(*request, *response);
+  release_reference_service_ = create_service<ReleaseReference>(
+    runtime_interface("release_external_reference"),
+    [this](ReleaseReference::Request::SharedPtr request,
+    ReleaseReference::Response::SharedPtr response) {
+      release_reference(*request, *response);
     });
 
   const bool expose_navigation_interface = helpers::declare_startup_parameter<bool>(
     *this, "expose_navigation_topics", false,
     "Expose masked navigation references and FollowPath; cmd_vel requires is_dev or enable_nav2_cmd_vel.");
   publish_timer_ = create_wall_timer(tick_interval_, [this] {publish_latest_output();});
-  start_control(expose_navigation_interface);
+  start_control(expose_navigation_interface ? make_navigation : NavigationFactory{});
 }
 
 ControlScriptNode::~ControlScriptNode()
@@ -212,11 +221,9 @@ bool ControlScriptNode::receive_goal(const Goal & goal, bool token_authorized)
     return false;
   }
   const auto submitted = is_dev_ ? *time : timing::stamp_ns(goal.stamp);
-  const auto interface =
-    std::find_if(published->description.goals.begin(), published->description.goals.end(),
-      [&](const auto & item) {return item.name == goal.interface_name;});
-  if ((!is_dev_ && submitted > *time) || interface == published->description.goals.end() ||
-    goal.values.size() != interface->layout.value_count ||
+  const auto route = published->goal_routes.find(goal.interface_name);
+  if ((!is_dev_ && submitted > *time) || route == published->goal_routes.end() ||
+    goal.values.size() != route->second.size() ||
     (!goal.update_mask.empty() && goal.update_mask.size() != goal.values.size()))
   {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
@@ -244,14 +251,14 @@ bool ControlScriptNode::receive_goal(const Goal & goal, bool token_authorized)
     }
     rpp::List<double> values;
     values.resize(goal.values.size());
-    const auto & route = published->goal_routes.at(goal.interface_name);
+    const auto & indices = route->second;
     for (std::size_t axis = 0; axis < goal.values.size(); ++axis) {
-      values[route[axis]] = goal.values[axis];
+      values[indices[axis]] = goal.values[axis];
     }
     rpp::List<bool> mask;
     mask.resize(goal.update_mask.size());
     for (std::size_t axis = 0; axis < goal.update_mask.size(); ++axis) {
-      mask[route[axis]] = goal.update_mask[axis];
+      mask[indices[axis]] = goal.update_mask[axis];
     }
     const auto status = script_->set_point(goal.interface_name, values, mask, goal.deadline_ns);
     if (!control_success(status)) {
@@ -300,7 +307,7 @@ std::optional<ControlScriptNode::Inputs> ControlScriptNode::read_tick_inputs(
   return inputs_;
 }
 
-void ControlScriptNode::start_control(bool expose_navigation_interface)
+void ControlScriptNode::start_control(const NavigationFactory & make_navigation)
 {
   try {
     runtime_.emplace(build_runtime());
@@ -309,7 +316,7 @@ void ControlScriptNode::start_control(bool expose_navigation_interface)
     create_slot_manager();
     // Validate the navigation contract before starting a worker thread. A failed
     // NavigationInterface constructor cannot leave a joinable thread behind.
-    if (expose_navigation_interface) {navigation_interface_.emplace(*this);}
+    if (make_navigation) {navigation_interface_ = make_navigation(*this);}
 
     worker_ = std::thread([this] {run_worker();});
   } catch (const std::exception & error) {
@@ -329,6 +336,11 @@ void ControlScriptNode::start_control(bool expose_navigation_interface)
     enable_service_->get_service_name());
 }
 
+std::string ControlScriptNode::runtime_interface(const std::string & name) const
+{
+  return runtime_settings_.interface_prefix + "/" + name;
+}
+
 ControlScriptNode::Runtime ControlScriptNode::build_runtime()
 {
   rpp::RppDataManager data_manager(rpp::RPP_HOME, workspace_);
@@ -336,7 +348,8 @@ ControlScriptNode::Runtime ControlScriptNode::build_runtime()
   builder.set_slot_manager_logger_name(helpers::declare_startup_parameter<std::string>(
     *this, "slot_manager_logger_name", "ctl_SM", "Logger name for component lifecycle messages."));
   return builder.build_script({
-      rpp::LibraryScript{script_library_, script_name_}, {}, {}, std::string(get_namespace())});
+      rpp::ScriptDescriptionPath{runtime_settings_.description_path},
+      runtime_settings_.configuration, {}, runtime_settings_.namespace_name});
 }
 
 void ControlScriptNode::initialize_routes(
@@ -400,8 +413,9 @@ void ControlScriptNode::create_slot_manager()
       const auto description = controller->getDesc();
       return make_handover_state_(state_type, &description);
     };
-  slot_manager_.emplace(
-    *this, *runtime_, rpp_ros2::SlotManagerRosOptions{}, std::move(callbacks));
+  rpp_ros2::SlotManagerRosOptions options;
+  options.namespace_prefix = runtime_settings_.interface_prefix;
+  slot_manager_.emplace(*this, *runtime_, std::move(options), std::move(callbacks));
 }
 
 rpp::HandoverState ControlScriptNode::make_application_handover(const std::type_info & state_type)
@@ -665,39 +679,34 @@ void ControlScriptNode::accept_routes(
   bindings.active_instances = helpers::active_instance_ids(runtime);
 
   auto layout = std::make_shared<OutputLayout>();
+  layout->description.source = runtime_settings_.namespace_name == "/" ?
+    runtime_settings_.interface_prefix.substr(1) : runtime_settings_.interface_prefix;
+  layout->description.revision = bindings.route_revision + 1;
+  using Port = helpers::NumericPort;
+  helpers::GraphWriter graph(layout->description);
+  const auto & context = runtime.get_context();
+  rpp_ros2::add_script_components(layout->description, context,
+    [&](const auto & component, const auto & entry) {
+      helpers::add_child_controller_ports(graph, component, entry);
+    });
   layout->measured_fields = script.state_layout();
   layout->state_routes =
     helpers::prepare_resource_interfaces(script.state_layout(), state_interface_definitions_);
   layout->command_routes = helpers::prepare_resource_interfaces(
     script.actuator_layout(), command_interface_definitions_);
   for (const auto & route : layout->state_routes) {
-    rpp_ros_interfaces::msg::NumericInterface description;
-    description.name = route.name;
-    description.layout = helpers::describe_layout(route.fields);
-    layout->description.state.push_back(std::move(description));
+    graph.port("", "state/" + route.name, route.name, Port::DIRECTION_INPUT, route.fields,
+      state_subscription_->get_topic_name(), "rpp_ros_interfaces/msg/NumericSample").role = "state";
   }
   for (const auto & route : layout->command_routes) {
-    rpp_ros_interfaces::msg::NumericInterface description;
-    description.name = route.name;
-    description.layout = helpers::describe_layout(route.fields);
-    layout->description.command.push_back(std::move(description));
+    graph.port("", "command/" + route.name, route.name, Port::DIRECTION_OUTPUT, route.fields,
+      command_publisher_->get_topic_name(),
+        "rpp_ros_interfaces/msg/NumericSample").role = "command";
   }
   for (const auto & name : script.controller_names()) {
     const auto & definition = script.controller_layout(name);
-    rpp_ros_interfaces::msg::ControlInterface interface;
-    interface.name = name;
-    interface.state = helpers::describe_layout(definition.state());
-    interface.reference = helpers::describe_layout(definition.reference());
-    interface.control = helpers::describe_layout(definition.control());
-    interface.horizon_length = definition.horizon().horizon_length();
-    if (interface.horizon_length != 0) {
-      for (std::size_t scalar = 0; scalar < definition.reference().size(); ++scalar) {
-        for (std::size_t sample = 0; sample < definition.horizon().sample_count(); ++sample) {
-          interface.horizon_offsets_ns.push_back(definition.horizon().offset(scalar, sample));
-        }
-      }
-    }
-    layout->description.controllers.push_back(std::move(interface));
+    helpers::add_controller_ports(graph, rpp_ros2::layout_component_id("controller", name),
+      definition);
   }
   std::set<std::string> generator_instances;
   for (const auto & name : script.goal_names()) {
@@ -710,13 +719,23 @@ void ControlScriptNode::accept_routes(
     {
       throw std::invalid_argument("Cannot redefine goal layout for generator '" + name + "'");
     }
-    rpp_ros_interfaces::msg::NumericInterface goal;
-    goal.name = name;
-    goal.layout = helpers::describe_layout(previous->second);
+    graph.port("", "goal/" + name, name, Port::DIRECTION_INPUT, previous->second,
+      goal_subscription_->get_topic_name(), "rpp_ros_interfaces/msg/NumericGoal").role = "goal";
+    graph.port(rpp_ros2::layout_component_id("reference", name), "goal", name,
+      Port::DIRECTION_INPUT, available).role = "goal";
     layout->goal_routes.emplace(name, rpp_interfaces::field_route(available, previous->second));
-    layout->description.goals.push_back(std::move(goal));
     generator_instances.insert(script.goal_instance_id(name));
   }
+  try {
+    auto description = layout->description;
+    helpers::GraphWriter routes(description);
+    helpers::add_script_graph_routes(routes, script, context,
+      layout->state_routes, layout->command_routes, layout->goal_routes);
+    layout->description = std::move(description);
+  } catch (const std::exception & error) {
+    RCLCPP_WARN(get_logger(), "Could not describe ScriptGraph: %s", error.what());
+  }
+
   for (auto stamps = goal_stamps_.begin(); stamps != goal_stamps_.end(); ) {
     if (!generator_instances.count(stamps->first)) {
       stamps = goal_stamps_.erase(stamps);
@@ -895,6 +914,7 @@ void ControlScriptNode::publish_latest_output()
         sample.values[axis] = output.actuator_values[route.indices[axis]];
       }
       command_publisher_->publish(sample);
+      if (navigation_interface_) {navigation_interface_->publish_command(sample);}
     }
   }
   log_control_transition(last_published_status_, output.status);

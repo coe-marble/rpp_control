@@ -1,6 +1,7 @@
 #include <rpp_control/ros/navigation_interface.hpp>
 #include <rpp_control/ros/control_script_node.hpp>
 #include <rpp_control/ros/control_script_time.hpp>
+#include <rpp_ros2/script_layout.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -13,10 +14,11 @@ namespace timing = time_helpers;
 
 void NavigationInterface::initialize_follow_path()
 {
-  path_server_ = rclcpp_action::create_server<FollowPath>(&node_, "follow_path",
-      [this](const auto & id, auto goal) {return accept_path(id, std::move(goal));},
-      [](auto) {return rclcpp_action::CancelResponse::ACCEPT;},
-      [this](auto goal) {start_path(std::move(goal));});
+  path_server_ = rclcpp_action::create_server<FollowPath>(
+      &node_, node_.runtime_interface("follow_path"),
+    [this](const auto & id, auto goal) {return accept_path(id, std::move(goal));},
+    [](auto) {return rclcpp_action::CancelResponse::ACCEPT;},
+    [this](auto goal) {start_path(std::move(goal));});
   path_timer_ = node_.create_wall_timer(node_.tick_interval_, [this] {update_path();});
 }
 
@@ -33,7 +35,8 @@ void NavigationInterface::bind_path_state()
   path_state_route_.reset();
   if (!node_.layout_) {return;}
   std::size_t matches = 0;
-  for (const auto & interface : node_.layout_->description.goals) {
+  for (const auto & interface : node_.layout_->description.ports) {
+    if (interface.role != "goal") {continue;}
     if (!generator_.empty() && interface.name != generator_) {continue;}
     for (const auto & position : interface.layout.fields) {
       if (position.resource.empty() || (!resource_.empty() && position.resource != resource_) ||
@@ -51,7 +54,8 @@ void NavigationInterface::bind_path_state()
     }
   }
   if (matches != 1) {path_binding_.reset(); return;}
-  const auto measured = node_helpers::describe_layout(node_.layout_->measured_fields);
+  const auto measured = rpp_ros2::describe_numeric_layout<rpp_ros_interfaces::msg::NumericLayout>(
+    node_.layout_->measured_fields);
   const auto & target = path_binding_->linear;
   auto measured_target = target;
   measured_target.name = target.resource + ".position";

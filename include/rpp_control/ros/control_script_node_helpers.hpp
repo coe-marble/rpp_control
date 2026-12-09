@@ -2,17 +2,20 @@
 
 #include <rpp_control/ros/control_script_time.hpp>
 
-#include <rpp_ros_interfaces/msg/control_script_status.hpp>
-#include <rpp_ros_interfaces/msg/numeric_field.hpp>
-#include <rpp_ros_interfaces/msg/numeric_layout.hpp>
+#include <rpp_ros_interfaces/msg/control_status.hpp>
+#include <rpp_ros2/script_graph.hpp>
+#include <rpp_ros_interfaces/msg/script_graph.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/node.hpp>
 #include <rpp_control/auxiliary_state.hpp>
+#include <rpp_control/cascade_control_law.hpp>
 #include <rpp_control/control_script.hpp>
 #include <rpp_interfaces/field_routing.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -23,9 +26,10 @@
 // and component status snapshots.
 namespace rpp_control::node_helpers
 {
-using Status = rpp_ros_interfaces::msg::ControlScriptStatus;
-using NumericLayout = rpp_ros_interfaces::msg::NumericLayout;
-using NumericField = rpp_ros_interfaces::msg::NumericField;
+using Status = rpp_ros_interfaces::msg::ControlStatus;
+using ScriptGraph = rpp_ros_interfaces::msg::ScriptGraph;
+using GraphWriter = rpp_ros2::ScriptGraphWriter<ScriptGraph>;
+using NumericPort = GraphWriter::Port;
 using ControlScript = BasicControlScript<true>;
 namespace contract = rpp_interfaces::contract;
 
@@ -49,25 +53,39 @@ inline time_helpers::Duration declare_duration(
       node, name, default_seconds, "Positive duration in seconds."));
 }
 
-inline NumericLayout describe_layout(const rpp_interfaces::FieldLayout & layout)
+inline void add_controller_ports(
+  GraphWriter & graph, const std::string & id,
+  const rpp_interfaces::ControlLawLayout & layout)
 {
-  NumericLayout message;
-  message.value_count = static_cast<std::uint32_t>(layout.size());
-  for (std::size_t index = 0; index < layout.fields().size(); ++index) {
-    const auto & field = layout.fields()[index];
-    const auto & range = layout.ranges()[index];
-    NumericField description;
-    description.name = field.name;
-    description.coordinate_kind = field.kind;
-    description.quantity = field.quantity;
-    description.offset = static_cast<std::uint32_t>(range.offset);
-    description.width = static_cast<std::uint32_t>(range.size);
-    description.frame_id = field.frameId;
-    description.child_frame_id = field.childFrameId;
-    description.resource = field.resource;
-    message.fields.push_back(std::move(description));
+  graph.port(id, "state", "state", NumericPort::DIRECTION_INPUT, layout.state()).role = "state";
+  graph.port(id, "control", "control", NumericPort::DIRECTION_OUTPUT,
+      layout.control()).role = "control";
+  auto & reference = graph.port(id, "reference", "reference",
+    NumericPort::DIRECTION_INPUT, layout.reference());
+  reference.role = "reference";
+  reference.horizon_length = layout.horizon().horizon_length();
+  if (reference.horizon_length != 0) {
+    for (std::size_t scalar = 0; scalar < layout.reference().size(); ++scalar) {
+      for (std::size_t sample = 0; sample < layout.horizon().sample_count(); ++sample) {
+        reference.horizon_offsets_ns.push_back(layout.horizon().offset(scalar, sample));
+      }
+    }
   }
-  return message;
+}
+
+inline void add_child_controller_ports(
+  GraphWriter & graph, const rpp::SubcomponentContext & component,
+  const rpp_ros_interfaces::msg::ScriptComponent & entry)
+{
+  // Root ports come from the script's accepted routes. Children have their own contracts.
+  const auto state = component.get_state();
+  if (!entry.parent_id.empty() && component.get_plugin_type() == "rpp_interfaces::ControlLaw" &&
+    (state == rpp::LifecycleState::INACTIVE || state == rpp::LifecycleState::ACTIVE))
+  {
+    const auto controller = component.get_instance<rpp_interfaces::ControlLaw>();
+    add_controller_ports(graph, entry.id,
+      rpp_interfaces::ControlLawLayout(controller->getDesc().as_struct()));
+  }
 }
 
 struct NumericInterfaceRoute
@@ -104,6 +122,188 @@ inline std::vector<NumericInterfaceRoute> prepare_resource_interfaces(
       {name, previous->second, rpp_interfaces::field_route(full_layout, previous->second)});
   }
   return routes;
+}
+
+inline void add_script_graph_routes(
+  GraphWriter & graph, const ControlScript & script,
+  const rpp::ComponentContext & context,
+  const std::vector<NumericInterfaceRoute> & state_routes,
+  const std::vector<NumericInterfaceRoute> & command_routes,
+  const std::map<std::string, std::vector<std::size_t>> & goal_routes)
+{
+  constexpr auto input = NumericPort::DIRECTION_INPUT;
+  constexpr auto output = NumericPort::DIRECTION_OUTPUT;
+  constexpr auto missing = std::numeric_limits<std::size_t>::max();
+
+  script.visit_prepared_routes([&](const auto & provider, const auto & generators,
+    const auto & controllers, const auto & allocators, const auto & sinks, const auto & router,
+    auto state_signal, auto command_signal, auto actuator_signal) {
+      const auto provider_id = rpp_ros2::layout_component_id("state_provider", provider);
+      const auto state_id = GraphWriter::id(provider_id, "state_out");
+      if (!provider.empty()) {
+        const auto & fields = script.state_layout();
+        graph.port(provider_id, "state_in", "state", input, fields).role = "state";
+        graph.port(provider_id, "state_out", "state", output, fields).role = "state";
+        const auto indices = rpp_interfaces::field_route(fields, fields);
+        for (const auto & route : state_routes) {
+          graph.bind_shared(GraphWriter::id("", "state/" + route.name), route.indices,
+            GraphWriter::id(provider_id, "state_in"), indices);
+        }
+      }
+      const auto bind_state = [&](const std::string & target, const auto & consumer) {
+        if (provider.empty() || consumer.state_route == missing) {return;}
+        graph.bind(state_id, GraphWriter::id(target, "state"), {},
+          router.indices(consumer.state_route));
+      };
+
+      for (const auto & generator : generators) {
+        const auto id = rpp_ros2::layout_component_id("reference", generator.name);
+        graph.port(id, "state", "state", input, generator.state).role = "state";
+        auto & reference = graph.port(id, "reference", "reference", output, generator.outputs);
+        reference.role = "reference";
+        reference.horizon_length = generator.horizon.horizon_length();
+        if (reference.horizon_length) {
+          for (std::size_t scalar = 0; scalar < generator.outputs.size(); ++scalar) {
+            for (std::size_t sample = 0; sample < generator.horizon.sample_count(); ++sample) {
+              reference.horizon_offsets_ns.push_back(generator.horizon.offset(scalar, sample));
+            }
+          }
+        }
+        bind_state(id, generator);
+        const auto goal = goal_routes.find(generator.name);
+        if (goal != goal_routes.end()) {
+          // goal_routes gives the destination scalar for each published input scalar.
+          const auto & indices = goal->second;
+          GraphWriter::Indices direct(generator.targets.size(), missing);
+          for (std::size_t scalar = 0; scalar < indices.size(); ++scalar) {
+            direct[indices[scalar]] = scalar;
+          }
+          // The component port is defined in the target layout, which may have a different order.
+          const auto target = GraphWriter::id(id, "goal");
+          graph.bind(GraphWriter::id("", "goal/" + generator.name), target, {}, direct);
+        }
+      }
+      for (const auto & controller : controllers) {
+        const auto id = rpp_ros2::layout_component_id("controller", controller.name);
+        bind_state(id, controller);
+        const auto samples = controller.layout.horizon().sample_count();
+        for (std::size_t source = 0; source < generators.size(); ++source) {
+          const auto & generator = generators[source];
+          GraphWriter::Indices direct(controller.layout.reference().size(), missing);
+          bool connected = false;
+          for (std::size_t scalar = 0; scalar < direct.size(); ++scalar) {
+            const auto & route = controller.reference_route[scalar * samples];
+            if (route.generator == source) {
+              direct[scalar] = route.value / generator.horizon.sample_count();
+              connected = true;
+            }
+          }
+          if (connected) {
+            graph.bind(GraphWriter::id(rpp_ros2::layout_component_id("reference", generator.name),
+              "reference"), GraphWriter::id(id, "reference"), {}, direct);
+          }
+        }
+      }
+      for (const auto & allocator : allocators) {
+        const auto id = rpp_ros2::layout_component_id("allocator", allocator.name);
+        graph.port(id, "state", "state", input, allocator.state).role = "state";
+        graph.port(id, "control", "control", input, allocator.inputs).role = "control";
+        graph.port(id, "command", "command", output, allocator.outputs).role = "command";
+        bind_state(id, allocator);
+        if (allocator.input_route == missing || allocator.output_route == missing) {continue;}
+        for (const auto controller_index : allocator.command_sources) {
+          const auto & controller = controllers[controller_index];
+          if (controller.output_route == missing) {continue;}
+          graph.bind_shared(GraphWriter::id(rpp_ros2::layout_component_id("controller",
+            controller.name),
+            "control"), router.indices(controller.output_route),
+            GraphWriter::id(id, "control"), router.indices(allocator.input_route));
+        }
+        for (const auto & route : command_routes) {
+          graph.bind_shared(GraphWriter::id(id, "command"), router.indices(allocator.output_route),
+            GraphWriter::id("", "command/" + route.name), route.indices);
+        }
+      }
+      for (const auto & sink : sinks) {
+        const auto id = rpp_ros2::layout_component_id("signal_sink", sink.name);
+        const auto plugin = context.get_subcomponent_context("signal_sink", sink.name)
+        .template get_instance<rpp_interfaces::SignalSink>();
+        const rpp_interfaces::FieldLayout fields(plugin->getDesc().as_struct().fields);
+        const auto target = graph.port(id, "input", "input", input, fields).id;
+        GraphWriter::Indices state(fields.size(), missing), control(fields.size(), missing),
+        actuator(fields.size(), missing);
+        sink.input.visit_routes([&](auto destination, auto signal, auto source) {
+          if (signal == state_signal) {state[destination] = source;}
+          if (signal == command_signal) {control[destination] = source;}
+          if (signal == actuator_signal) {actuator[destination] = source;}
+          });
+        if (!provider.empty()) {
+          graph.bind_shared(state_id, rpp_interfaces::field_route(script.state_layout(),
+            script.state_layout()), target, state);
+        }
+        for (const auto & controller : controllers) {
+          if (controller.output_route != missing) {
+            graph.bind_shared(GraphWriter::id(rpp_ros2::layout_component_id("controller",
+              controller.name), "control"), router.indices(controller.output_route), target,
+              control);
+          }
+        }
+        for (const auto & allocator : allocators) {
+          if (allocator.output_route != missing) {
+            graph.bind_shared(GraphWriter::id(rpp_ros2::layout_component_id("allocator",
+              allocator.name), "command"), router.indices(allocator.output_route), target,
+              actuator);
+          }
+        }
+      }
+    });
+  const auto inspect_tree = [&](auto && inspect, const rpp::SubcomponentContext & child,
+    const std::string & owner) -> void
+    {
+      const auto state = child.get_state();
+      if (child.get_plugin_type() == "rpp_interfaces::ControlLaw" &&
+        (state == rpp::LifecycleState::INACTIVE || state == rpp::LifecycleState::ACTIVE))
+      {
+        const auto plugin = child.get_instance<rpp_interfaces::ControlLaw>();
+        if (const auto cascade = std::dynamic_pointer_cast<CascadeRouteInspection>(plugin)) {
+          cascade->visit_cascade_routes([&](const auto & from, const auto & to,
+            const auto & fields) {
+              const auto port_id = [&](const auto & endpoint) {
+                return GraphWriter::id(endpoint.first.empty() ? owner : owner + "/" +
+                endpoint.first,
+                    endpoint.second);
+              };
+              if (graph.has_port(port_id(from)) && graph.has_port(port_id(to))) {
+                graph.bind(port_id(from), port_id(to), owner, fields);
+              }
+            });
+        }
+      }
+      for (const auto & [slot, component] : child.get_subcomponents()) {
+        inspect(inspect, *component,
+          rpp_ros2::layout_component_id(slot, component->get_name(), owner));
+      }
+    };
+  for (const auto & child : context.enumerate_subcomponent_contexts("controller")) {
+    inspect_tree(inspect_tree, *child,
+        rpp_ros2::layout_component_id("controller", child->get_name()));
+  }
+  for (const auto & child : context.enumerate_subcomponent_contexts("mission_monitor")) {
+    const auto state = child->get_state();
+    if (state != rpp::LifecycleState::INACTIVE && state != rpp::LifecycleState::ACTIVE) {continue;}
+    const auto desc = child->get_instance<rpp_interfaces::MissionMonitor>()->getDesc().as_struct();
+    const auto owner = rpp_ros2::layout_component_id("mission_monitor", child->get_name());
+    if (!desc.state.fields.empty()) {
+      graph.port(owner, "state", "state", input, rpp_interfaces::FieldLayout(desc.state.fields));
+    }
+    if (!desc.reference.fields.empty()) {
+      graph.port(owner, "reference", "reference", input,
+          rpp_interfaces::FieldLayout(desc.reference.fields));
+    }
+    if (!desc.goal.fields.empty()) {
+      graph.port(owner, "goal", "goal", input, rpp_interfaces::FieldLayout(desc.goal.fields));
+    }
+  }
 }
 
 inline Status make_status(

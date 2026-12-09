@@ -26,6 +26,8 @@ public:
   RPP_PARAMETERS(
     ParameterDescription::create<std::string>("frame_id", "base_link"),
     ParameterDescription::create<std::string>("resource", "base"),
+    ParameterDescription::create<std::string>("input_force_field", ""),
+    ParameterDescription::create<std::string>("input_moment_field", ""),
     ParameterDescription::create<bool>("enable_x", true),
     ParameterDescription::create<bool>("enable_y", true),
     ParameterDescription::create<bool>("enable_yaw", true),
@@ -40,6 +42,8 @@ public:
     }
     const auto frame = context.get_parameter<std::string>("frame_id");
     const auto resource = context.get_parameter<std::string>("resource");
+    const auto force = context.get_parameter<std::string>("input_force_field");
+    const auto moment = context.get_parameter<std::string>("input_moment_field");
     const auto rates = context.get_parameter<std::vector<double>>("max_wrench_rate");
     if (frame.empty() || resource.empty() || rates.size() != 3 ||
       !std::all_of(rates.begin(), rates.end(), [](double rate) {
@@ -49,11 +53,19 @@ public:
       return rpp::CallbackResult::failure(
         "Wrench frame/resource must be nonempty; rates must contain three finite nonnegative values");
     }
-    wrench_ = rpp_interfaces::FieldLayout({
-      {resource + ".cmdForce", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
-        rpp_interfaces::contract::QUANTITY_FORCE, 2, frame, frame, resource},
-      {resource + ".cmdMoment", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
-        rpp_interfaces::contract::QUANTITY_MOMENT, 1, frame, frame, resource}});
+    const auto force_command = resource + ".cmdForce";
+    const auto moment_command = resource + ".cmdMoment";
+    const auto wrench_layout = [&](const std::string & force_name,
+      const std::string & moment_name) {
+        return rpp_interfaces::FieldLayout({
+        {force_name, rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+          rpp_interfaces::contract::QUANTITY_FORCE, 2, frame, frame, resource},
+        {moment_name, rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+          rpp_interfaces::contract::QUANTITY_MOMENT, 1, frame, frame, resource}});
+      };
+    wrench_ = wrench_layout(force.empty() ? force_command : force,
+      moment.empty() ? moment_command : moment);
+    commands_ = wrench_layout(force_command, moment_command);
     enabled_ = {context.get_parameter<bool>("enable_x"), context.get_parameter<bool>("enable_y"),
       context.get_parameter<bool>("enable_yaw")};
     std::copy(rates.begin(), rates.end(), rates_.begin());
@@ -65,7 +77,7 @@ public:
   ControlLawDesc::Const getDesc() override
   {
     if (!configured_) {throw std::logic_error("Configure the wrench smoother first");}
-    return rpp_control::control_description({}, wrench_, wrench_);
+    return rpp_control::control_description({}, wrench_, commands_);
   }
 
   Result compute(
@@ -81,7 +93,7 @@ public:
         (!input_valid.empty() && input_valid.size() != 3) ||
         !wrench_.valid_row(reference) ||
         (previous_control_valid &&
-        (previous_control.size() != 3 || !wrench_.valid_row(previous_control))))
+        (previous_control.size() != 3 || !commands_.valid_row(previous_control))))
       {
         return failure(rpp_interfaces::contract::CODE_INVALID_INPUT);
       }
@@ -127,13 +139,14 @@ public:
     active_ = configured_ = false;
     outputs_.clear();
     wrench_ = rpp_interfaces::FieldLayout{};
+    commands_ = rpp_interfaces::FieldLayout{};
     return {};
   }
   void reset() override {}
 
 private:
   Result failure(std::uint8_t code) const {return {outputs_.empty(), code};}
-  rpp_interfaces::FieldLayout wrench_;
+  rpp_interfaces::FieldLayout wrench_, commands_;
   rpp_control::NumericOutputPool outputs_;
   std::array<bool, 3> enabled_{};
   std::array<double, 3> rates_{};

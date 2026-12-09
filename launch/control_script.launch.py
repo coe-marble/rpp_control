@@ -17,7 +17,15 @@ def generate_launch_description() -> LaunchDescription:
         ),
         DeclareLaunchArgument('script_library', default_value='rpp_control'),
         DeclareLaunchArgument('script_name', default_value='control_script'),
-        DeclareLaunchArgument('namespace', default_value=''),
+        DeclareLaunchArgument(
+            'script_configuration',
+            default_value='',
+            description='Script configuration name. Empty uses the active configuration.',
+        ),
+        DeclareLaunchArgument(
+            'namespace', default_value='',
+            description='ROS namespace for the node and shared rpp_layout topic.',
+        ),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('control_frequency_hz', default_value='50.0'),
         DeclareLaunchArgument('state_timeout_sec', default_value='1.0'),
@@ -44,6 +52,9 @@ def generate_launch_description() -> LaunchDescription:
                 ),
                 'script_name': ParameterValue(
                     LaunchConfiguration('script_name'), value_type=str
+                ),
+                'script_configuration': ParameterValue(
+                    LaunchConfiguration('script_configuration'), value_type=str
                 ),
                 'use_sim_time': ParameterValue(
                     LaunchConfiguration('use_sim_time'), value_type=bool

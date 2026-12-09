@@ -15,6 +15,8 @@ public:
     ParameterDescription::create<PidParameters>("pid_n"),
     ParameterDescription::create<std::string>("frame_id", "base_link"),
     ParameterDescription::create<std::string>("resource", "base"),
+    ParameterDescription::create<std::string>("output_force_field", ""),
+    ParameterDescription::create<std::string>("output_moment_field", ""),
     ParameterDescription::create<bool>("scale_normalized_output", false),
     ParameterDescription::create<std::vector<double>>("positive_output_scales",
     std::vector<double>{1.0, 1.0, 1.0}),
@@ -27,6 +29,8 @@ public:
     configure_output_scaling(context);
     const auto frame = context.get_parameter<std::string>("frame_id");
     const auto resource = context.get_parameter<std::string>("resource");
+    const auto force = context.get_parameter<std::string>("output_force_field");
+    const auto moment = context.get_parameter<std::string>("output_moment_field");
     if (frame.empty() || resource.empty()) {
       return rpp::CallbackResult::failure("Twist PID frame_id and resource must be nonempty");
     }
@@ -37,9 +41,11 @@ public:
         rpp_interfaces::contract::QUANTITY_ANGULAR_VELOCITY, 1, frame, frame, resource}
     }};
     FieldsDesc commands{{
-      {resource + ".cmdForce", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {force.empty() ? resource + ".cmdForce" : force,
+        rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_FORCE, 2, frame, frame, resource},
-      {resource + ".cmdMoment", rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
+      {moment.empty() ? resource + ".cmdMoment" : moment,
+        rpp_interfaces::contract::COORDINATE_EUCLIDEAN,
         rpp_interfaces::contract::QUANTITY_MOMENT, 1, frame, frame, resource}
     }};
     return configure_pid(context, state, rpp_control::command_fields(state), commands, {

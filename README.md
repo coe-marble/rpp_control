@@ -16,10 +16,26 @@ ros2 launch rpp_control control_script.launch.py
 ```
 
 The launch file uses the installed workspace and the bundled
-`rpp_control::control_script` description. It selects the planar cascade,
-interpolating reference generator, and waterjet allocator. Register the
-`rpp_interfaces` schemas and configured `rpp_control` plugins before launching.
-Use `rpp_workspace`, `script_library`, and `script_name` to select a configuration.
+`rpp_control::control_script` description. The bundled active configuration,
+`Default`, selects the planar cascade, interpolating reference generator, and
+waterjet allocator. Register the `rpp_interfaces` schemas and configured
+`rpp_control` plugins before launching.
+Use `rpp_workspace`, `script_library`, and `script_name` to select a script.
+Set `script_configuration` to select a configuration by name. When left empty,
+the node uses the active configuration from the script description.
+
+Set **Runtime name** in RPP Workspace's **Configure** dialog to name the
+script's ROS interfaces. The name is shared by all configurations of the script
+and defaults to the script name. The control node exposes topics, services,
+and actions under `/<namespace>/<runtime_name>`. Slot interfaces add the slot
+name, for example `/boat/controller_runtime/reference/get_status`.
+A non-root ROS node namespace takes precedence over the namespace saved on the
+selected configuration. With the root ROS node namespace, the saved namespace
+is used when present.
+
+The `~/` examples below refer to the runtime interface prefix. ROS remappings
+can connect the navigation topics and action to existing namespace-relative
+Nav2 interfaces.
 
 Component lifecycle logs use `ctl_SM`, including nested components and later slot
 operations. Set the startup ROS parameter `slot_manager_logger_name` to change it.
@@ -32,20 +48,22 @@ for every actuator, subject to its declared limits.
 
 ## ROS inputs and outputs
 
-Read `~/layout` before publishing numeric inputs.
+Read `/<namespace>/rpp_layout` (or `/rpp_layout` at the root namespace) before
+publishing numeric inputs. Select the `ScriptGraph` whose `source` matches the
+namespace-qualified RPP runtime name.
 
 - `state` describes measurement interfaces, grouped by field resource.
 - `command` describes final actuator interfaces, grouped by field resource.
-- `controllers` advertises each selected controller's flat state, reference,
-  control, and horizon descriptions.
-- `goals` advertises reference-generator instance names and their compact target layouts.
+- Each component contains its own ports. Controller reference ports include the horizon when present.
+- Script boundary goal inputs on the goal topic advertise reference-generator names and their compact target layouts.
+- `bindings[]` describes connections from the prepared control routes for inspection.
 
 Publish `NumericSample` on `~/state` using an advertised measurement name and field
 order. Resources can update independently. The node combines them using the oldest
 contributing ROS timestamp for freshness checks.
 
 Publish `NumericGoal` on `~/goal`. Its `interface_name` selects a reference-generator
-instance from `ControlLayout.goals`; `identity_token` must own that interface.
+instance from the layout's `goal` entries; `identity_token` must own that interface.
 Values follow that generator's advertised target
 layout. `deadline_ns` is an absolute time in the node's ROS clock. An empty
 `update_mask` updates every target scalar. False entries preserve their values,
@@ -75,7 +93,7 @@ Goal submission ordering is tracked per generator instance.
 
 ## Reference ownership
 
-Call `request_external_reference` with `interface_name` from `ControlLayout.goals`
+Call `request_external_reference` with the name of an advertised `goal` interface
 and an introspection `identity`. Success returns `identity_token`. Each whole
 interface has exactly one owner; a second request fails even if its identity
 matches. Include the token in every numeric or masked reference update.
@@ -90,7 +108,7 @@ Execution uses `~/enable`; there is no control-token or signal-selection service
 ## Navigation command topics
 
 Set `expose_navigation_topics:=true` to construct the optional `NavigationInterface`
-component in `control_script_node`. It accepts namespace-relative `cmd_pos`
+component in `control_script_node`. It accepts runtime-relative `cmd_pos`
 (`PoseStamped`) and `cmd_wrench` (`WrenchStamped`) when `is_dev=true`.
 `cmd_vel` (`TwistStamped`) is exposed when **`is_dev` or `enable_nav2_cmd_vel`
 is true**. `is_dev` defaults to false; `enable_nav2_cmd_vel` defaults to true.
@@ -359,20 +377,21 @@ supervision or additional inputs; running a Nav2 costmap does not add them impli
 Numeric computation uses preallocated result buffers and performs no allocation,
 logging, ROS communication, or path updates.
 
-The bundled `path_following` script pairs the path generator with a
-`CascadeController2`: `ctl1` is pure pursuit and `ctl0` is the shared twist PID.
+The bundled `path_following` configuration of `control_script` pairs the path
+generator with a `CascadeController2`. Its `ctl1` is pure pursuit and its `ctl0`
+is the shared twist PID.
 It includes the state provider, allocator, and both mission monitors:
 
 ```sh
 ros2 launch rpp_control control_script.launch.py \
-  script_name:=path_following expose_navigation_topics:=true \
+  script_configuration:=path_following expose_navigation_topics:=true \
   navigation_generator:=path_reference navigation_goal_monitor:=goal_monitor
 ```
 
 Execution starts disabled. Supply state and enable it through `~/enable` before
 using `follow_path`. The reference interface is named `path_reference`.
 Tune the shared twist PID and allocator for the vehicle; the bundled twist PID
-gains default to zero. This script exposes pose/path goals; direct twist or wrench
+gains default to zero. This configuration exposes pose/path goals. Direct twist or wrench
 overrides require a configuration that also declares those generator targets.
 
 ## Flat plugin contracts

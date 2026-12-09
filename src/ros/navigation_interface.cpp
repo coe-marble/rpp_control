@@ -22,6 +22,14 @@ NavigationInterface::NavigationInterface(ControlScriptNode & node)
   goal_monitor_(node_helpers::declare_startup_parameter<std::string>(node,
     "navigation_goal_monitor", "",
     "Default goal-deciding mission monitor; empty requires one eligible active instance. FollowPath goal_checker_id overrides it.")),
+  nav2_cmd_vel_default_frame_(node_helpers::declare_startup_parameter<std::string>(node,
+    "nav2_cmd_vel_default_frame", "",
+    "Body frame for cmd_vel messages with an empty frame_id.")),
+  wrench_force_field_(node_helpers::declare_startup_parameter<std::string>(node,
+    "navigation_wrench_force_field", "", "Configured force target for navigation wrench inputs.")),
+  wrench_moment_field_(node_helpers::declare_startup_parameter<std::string>(node,
+    "navigation_wrench_moment_field", "",
+    "Configured moment target for navigation wrench inputs.")),
   command_timeout_(node_helpers::declare_duration(node, "navigation_reference_timeout_sec", 0.5))
 {
   const bool enable_nav2_cmd_vel = node_helpers::declare_startup_parameter<bool>(node,
@@ -47,26 +55,34 @@ NavigationInterface::NavigationInterface(ControlScriptNode & node)
     throw std::invalid_argument(
         "NavigationInterface requires an unambiguous active goal-capable MissionMonitor; set navigation_goal_monitor");
   }
+  configure_numeric_io();
+  bind_numeric_io(node_.layout_->description);
   initialize_follow_path();
   if (node_.is_dev_) {
-    pose_subscription_ = node_.create_subscription<Pose>("cmd_pos", rclcpp::QoS(10),
-        [this](Pose::ConstSharedPtr message) {receive_pose(*message);});
-    wrench_subscription_ = node_.create_subscription<Wrench>("cmd_wrench", rclcpp::QoS(10),
-        [this](Wrench::ConstSharedPtr message) {receive_wrench(*message);});
+    pose_subscription_ = node_.create_subscription<Pose>(
+      node_.runtime_interface("cmd_pos"), rclcpp::QoS(10),
+      [this](Pose::ConstSharedPtr message) {receive_pose(*message);});
+    wrench_subscription_ = node_.create_subscription<Wrench>(
+      node_.runtime_interface("cmd_wrench"), rclcpp::QoS(10),
+      [this](Wrench::ConstSharedPtr message) {receive_wrench(*message);});
   }
   if (node_.is_dev_ || enable_nav2_cmd_vel) {
-    twist_subscription_ = node_.create_subscription<Twist>("cmd_vel", rclcpp::QoS(10),
-        [this](Twist::ConstSharedPtr message) {receive_twist(*message);});
+    twist_subscription_ = node_.create_subscription<Twist>(
+      node_.runtime_interface("cmd_vel"), rclcpp::QoS(10),
+      [this](Twist::ConstSharedPtr message) {receive_twist(*message);});
   }
-  external_pose_subscription_ = node_.create_subscription<PoseReference>("pose_ext",
+  external_pose_subscription_ = node_.create_subscription<PoseReference>(
+      node_.runtime_interface("pose_ext"),
       rclcpp::QoS(10),
-      [this](PoseReference::ConstSharedPtr message) {receive_external_pose(*message);});
-  external_twist_subscription_ = node_.create_subscription<TwistReference>("twist_ext",
+    [this](PoseReference::ConstSharedPtr message) {receive_external_pose(*message);});
+  external_twist_subscription_ = node_.create_subscription<TwistReference>(
+      node_.runtime_interface("twist_ext"),
       rclcpp::QoS(10),
-      [this](TwistReference::ConstSharedPtr message) {receive_external_twist(*message);});
-  external_wrench_subscription_ = node_.create_subscription<WrenchReference>("wrench_ext",
+    [this](TwistReference::ConstSharedPtr message) {receive_external_twist(*message);});
+  external_wrench_subscription_ = node_.create_subscription<WrenchReference>(
+      node_.runtime_interface("wrench_ext"),
       rclcpp::QoS(10),
-      [this](WrenchReference::ConstSharedPtr message) {receive_external_wrench(*message);});
+    [this](WrenchReference::ConstSharedPtr message) {receive_external_wrench(*message);});
 }
 
 bool NavigationInterface::navigation_frames_match(
@@ -96,16 +112,24 @@ const NavigationInterface::Field * NavigationInterface::find_field(
 }
 
 bool NavigationInterface::consumed(
-  const Layout & layout, const Field & linear,
+  const ScriptGraph & layout, const Field & linear,
   const Field & angular)
 {
-  return std::any_of(layout.controllers.begin(), layout.controllers.end(),
-           [&](const auto & controller) {
-             const auto * input_linear = find_field(controller.reference, linear.name);
-             const auto * input_angular = find_field(controller.reference, angular.name);
-             return input_linear && input_angular && same_field(linear, *input_linear) &&
-                    same_field(angular, *input_angular);
-  });
+  const auto compatible_port = [&](const auto & port) {
+      if (port.direction != rpp_ros_interfaces::msg::NumericPort::DIRECTION_INPUT ||
+        port.role != "reference")
+      {
+        return false;
+      }
+      const auto * input_linear = find_field(port.layout, linear.name);
+      const auto * input_angular = find_field(port.layout, angular.name);
+      return input_linear && input_angular && same_field(linear, *input_linear) &&
+             same_field(angular, *input_angular);
+    };
+  return std::any_of(layout.components.begin(), layout.components.end(),
+           [&](const auto & component) {
+             return std::any_of(component.ports.begin(), component.ports.end(), compatible_port);
+    });
 }
 
 bool NavigationInterface::compatible(Kind kind, const Field & linear, const Field & angular)
@@ -135,10 +159,19 @@ bool NavigationInterface::compatible(Kind kind, const Field & linear, const Fiel
          angular.width == (linear.width == 2 ? 1u : 3u);
 }
 
+std::pair<std::string, std::string> NavigationInterface::wrench_field_names(
+  const std::string & resource) const
+{
+  return {
+    wrench_force_field_.empty() ? resource + ".cmdForce" : wrench_force_field_,
+    wrench_moment_field_.empty() ? resource + ".cmdMoment" : wrench_moment_field_,
+  };
+}
+
 NavigationInterface::Binding NavigationInterface::prepare_binding(
   Kind kind,
-  const rpp_ros_interfaces::msg::NumericInterface & interface,
-  const Field & linear, const Field & angular)
+  const rpp_ros_interfaces::msg::NumericPort & interface,
+  const Field & linear, const Field & angular) const
 {
   Binding binding;
   binding.linear = linear;
@@ -147,6 +180,9 @@ NavigationInterface::Binding NavigationInterface::prepare_binding(
   binding.goal.interface_name = interface.name;
   binding.goal.values.resize(interface.layout.value_count, 0.0);
   binding.goal.update_mask.resize(interface.layout.value_count, false);
+  const auto [force_name, moment_name] = wrench_field_names(linear.resource);
+  const auto force_selector = "." + force_name + ".selection";
+  const auto moment_selector = "." + moment_name + ".selection";
   for (const auto & field : interface.layout.fields) {
     if (field.resource != linear.resource || field.coordinate_kind != Field::COORDINATE_EUCLIDEAN ||
       field.quantity != Field::QUANTITY_NORMALIZED || !field.name.ends_with(".selection"))
@@ -156,8 +192,8 @@ NavigationInterface::Binding NavigationInterface::prepare_binding(
     const auto prefix = "." + linear.resource + ".";
     const bool velocity_linear = field.name.ends_with(prefix + "cmdLinearVelocity.selection");
     const bool velocity_angular = field.name.ends_with(prefix + "cmdAngularVelocity.selection");
-    const bool force = field.name.ends_with(prefix + "cmdForce.selection");
-    const bool moment = field.name.ends_with(prefix + "cmdMoment.selection");
+    const bool force = field.name.ends_with(force_selector);
+    const bool moment = field.name.ends_with(moment_selector);
     const bool angular_selection = velocity_angular || moment;
     if (!(velocity_linear || velocity_angular || force || moment) ||
       field.width != (angular_selection ? (linear.width == 2 ? 1u : 3u) : linear.width)) {continue;}
@@ -173,16 +209,16 @@ NavigationInterface::Binding NavigationInterface::prepare_binding(
   return binding;
 }
 
-void NavigationInterface::accept_layout(const Layout & layout)
+void NavigationInterface::accept_layout(const ScriptGraph & layout)
 {
   std::array<Routes, 3> prepared;
-  const std::array<std::string, 3> linear_names{"cmdPosition", "cmdLinearVelocity", "cmdForce"};
-  const std::array<std::string, 3> angular_names{"cmdOrientation", "cmdAngularVelocity",
-    "cmdMoment"};
+  const std::array<std::string, 2> linear_names{"cmdPosition", "cmdLinearVelocity"};
+  const std::array<std::string, 2> angular_names{"cmdOrientation", "cmdAngularVelocity"};
   for (std::size_t index = 0; index < prepared.size(); ++index) {
     std::size_t matches = 0;
     const auto kind = static_cast<Kind>(index);
-    for (const auto & interface : layout.goals) {
+    for (const auto & interface : layout.ports) {
+      if (interface.role != "goal") {continue;}
       // Validate bounds before preparing any index used by the command callbacks.
       const bool valid = std::all_of(interface.layout.fields.begin(), interface.layout.fields.end(),
           [&](const auto & field) {
@@ -194,10 +230,15 @@ void NavigationInterface::accept_layout(const Layout & layout)
       std::optional<Binding> target;
       std::size_t interface_matches = 0;
       for (const auto & linear : interface.layout.fields) {
-        if (linear.resource.empty() || (!resource_.empty() && linear.resource != resource_) ||
-          linear.name != linear.resource + "." + linear_names[index]) {continue;}
-        const auto * angular = find_field(interface.layout,
+        if (linear.resource.empty() || (!resource_.empty() && linear.resource != resource_)) {
+          continue;
+        }
+        const auto [linear_name, angular_name] = kind == Kind::Wrench ?
+          wrench_field_names(linear.resource) :
+          std::make_pair(linear.resource + "." + linear_names[index],
             linear.resource + "." + angular_names[index]);
+        if (linear.name != linear_name) {continue;}
+        const auto * angular = find_field(interface.layout, angular_name);
         if (!angular || !compatible(kind, linear, *angular) || !consumed(layout, linear,
             *angular))
         {
@@ -225,6 +266,7 @@ void NavigationInterface::accept_layout(const Layout & layout)
   }
   bindings_ = std::move(prepared);
   bind_path_state();
+  bind_numeric_io(layout);
 }
 
 void NavigationInterface::receive_pose(const Pose & message)
@@ -328,8 +370,14 @@ void NavigationInterface::submit(
     static_cast<builtin_interfaces::msg::Time>(received_at) : header.stamp;
   const auto deadline = time_helpers::navigation_deadline(stamp, received_at, command_timeout_);
   if (!deadline) {reject("invalid, future, or stale timestamp"); return;}
-  if (!navigation_frames_match(header.frame_id, binding.frame)) {
-    reject("frame_id does not match the declared reference frame"); return;
+  // Nav2's velocity smoother can clear frame_id while ramping down after a timeout.
+  const std::string & frame = override_reference_token && header.frame_id.empty() ?
+    nav2_cmd_vel_default_frame_ : header.frame_id;
+  if (!navigation_frames_match(frame, binding.frame)) {
+    RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
+      "Navigation reference rejected: frame_id '%s' does not match '%s'",
+      frame.c_str(), binding.frame.c_str());
+    return;
   }
   for (std::size_t axis = 0; axis < binding.linear.width; ++axis) {
     if (axes[axis] && !std::isfinite(linear[axis])) {

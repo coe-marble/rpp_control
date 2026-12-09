@@ -42,11 +42,12 @@ if(RPP_CONTROL_BUILD_ROS2)
   add_executable(control_script_node src/ros/control_script_node.cpp
     src/ros/control_script_monitors.cpp
     src/ros/control_script_references.cpp src/ros/navigation_interface.cpp
-    src/ros/navigation_follow_path.cpp)
+    src/ros/navigation_follow_path.cpp src/ros/navigation_numeric_io.cpp)
   target_compile_features(control_script_node PRIVATE cxx_std_20)
   target_link_libraries(control_script_node PRIVATE Threads::Threads rpp_control rpp_ros2::rpp_ros2
     rclcpp::rclcpp rclcpp_action::rclcpp_action ${nav2_msgs_TARGETS}
-    ${rcl_interfaces_TARGETS} ${std_srvs_TARGETS} ${geometry_msgs_TARGETS} ${rpp_ros_interfaces_TARGETS})
+    ${rcl_interfaces_TARGETS} ${std_msgs_TARGETS} ${std_srvs_TARGETS} ${geometry_msgs_TARGETS}
+    ${nav_msgs_TARGETS} ${rpp_ros_interfaces_TARGETS})
   install(TARGETS control_script_node DESTINATION lib/${PROJECT_NAME})
   install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
@@ -74,6 +75,9 @@ if(BUILD_TESTING)
     ament_add_gtest(test_control_script_time tests/control_script_time_tests.cpp)
     target_link_libraries(test_control_script_time rpp_control rclcpp::rclcpp
       ${builtin_interfaces_TARGETS} ${rpp_ros_interfaces_TARGETS})
+    ament_add_gtest(test_control_script_layout tests/control_script_layout_tests.cpp)
+    target_link_libraries(test_control_script_layout rpp_control rpp_ros2::rpp_ros2 rclcpp::rclcpp
+      ${rcl_interfaces_TARGETS} ${rpp_ros_interfaces_TARGETS})
   endif()
 
   add_custom_target(copy_test_directory ALL
@@ -85,6 +89,9 @@ if(BUILD_TESTING)
   add_dependencies(test_waterjet_allocator_safety copy_test_directory)
   add_dependencies(test_planar_path_reference copy_test_directory)
   add_dependencies(test_pure_pursuit copy_test_directory)
+  if(RPP_CONTROL_BUILD_ROS2)
+    add_dependencies(test_control_script_layout copy_test_directory)
+  endif()
 
   set(ament_cmake_copyright_FOUND TRUE)
   set(ament_cmake_cpplint_FOUND TRUE)

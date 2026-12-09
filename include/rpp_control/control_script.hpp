@@ -270,6 +270,14 @@ public:
 
   const std::string & goal_instance_id(const std::string & name) const;
 
+  // Synchronous inspection while the script owner has paused reconfiguration.
+  template<class Visitor>
+  void visit_prepared_routes(Visitor && visitor) const
+  {
+    visitor(state_provider_name_, reference_generators_, controllers_, allocators_,
+      signal_sinks_, signal_router_, state_signal_, command_signal_, actuator_signal_);
+  }
+
   rpp::List<double> & state();
 
   rpp::List<double> & references();

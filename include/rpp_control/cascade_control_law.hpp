@@ -12,13 +12,26 @@
 #include <rpp_control/numeric_output_pool.hpp>
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace rpp_control
 {
+// Read prepared cascade routes on the management thread.
+class CascadeRouteInspection
+{
+public:
+  using Endpoint = std::pair<std::string, std::string>;  // Relative component ID and port.
+  using Visitor = std::function<void(const Endpoint &, const Endpoint &,
+      const std::vector<std::size_t> &)>;
+  virtual ~CascadeRouteInspection() = default;
+  virtual void visit_cascade_routes(const Visitor & visitor) const = 0;
+};
+
 template<std::size_t ControllerCount>
-class CascadeControlLaw : public rpp_interfaces::ControlLaw
+class CascadeControlLaw : public rpp_interfaces::ControlLaw, public CascadeRouteInspection
 {
   static_assert(ControllerCount > 0 && ControllerCount <= 8);
 
@@ -42,6 +55,7 @@ public:
     std::array<Stage, ControllerCount> prepared;
     rpp_interfaces::FieldLayout state;
     rpp_interfaces::ReferenceHorizon outer_horizon;
+    std::unordered_map<std::string, std::string> command_producers;
     // ctl0 is innermost; execute from the highest required index towards ctl0.
     for (std::size_t i = 0; i < ControllerCount; ++i) {
       const auto slot_index = ControllerCount - 1 - i;
@@ -61,6 +75,16 @@ public:
       stage.set_layouts(std::move(desc));
       if (stage.commands.size() == 0) {
         return rpp::CallbackResult::failure(label + " must declare command outputs");
+      }
+      // Stages share a command signal scope but keep separate numeric layouts.
+      try {
+        rpp_interfaces::validate_signal_source("cascade commands", label, stage.commands,
+          command_producers);
+      } catch (const std::invalid_argument & error) {
+        return rpp::CallbackResult::failure(error.what());
+      }
+      for (const auto & field : stage.commands.fields()) {
+        command_producers.emplace(field.name, label);
       }
       if (i > 0) {
         try {
@@ -147,6 +171,34 @@ public:
     context_ = &context;
     last_auxiliary_time_ = 0;
     return {};
+  }
+
+  void visit_cascade_routes(const Visitor & visitor) const final
+  {
+    if (!context_) {return;}
+    std::string previous;
+    const auto samples = horizon_.sample_count();
+    for (const auto & stage : stages_) {
+      const auto & child = context_->get_subcomponent_context(stage.name);
+      const auto id = stage.name + "/" + child.get_name();
+      if (!stage.state_route.empty()) {
+        visitor({"", "state"}, {id, "state"}, stage.state_route);
+      }
+      if (!previous.empty() && !stage.reference_route.empty()) {
+        visitor({previous, "control"}, {id, "reference"}, stage.reference_route);
+      }
+      if (!stage.external_route.empty()) {
+        std::vector<std::size_t> direct;
+        const auto stride = previous.empty() ? samples : 1;
+        for (std::size_t i = 0; i < stage.external_route.size(); i += stride) {
+          direct.push_back(stage.external_route[i] / samples);
+        }
+        visitor({"", "reference"}, {id, "reference"}, direct);
+      }
+      previous = id;
+    }
+    visitor({previous, "control"}, {"", "control"},
+      rpp_interfaces::field_route(stages_.back().commands, commands_));
   }
 
   ControlLawDesc::Const getDesc() final
