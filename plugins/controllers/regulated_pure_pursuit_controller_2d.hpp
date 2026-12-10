@@ -1,15 +1,19 @@
 #pragma once
 
+#include <rpp_cpp/adapter_bases.hpp>
 #include <rpp_cpp/plugin.hpp>
 #include <rpp_plugin_types/rpp_interfaces/ControlLaw.hpp>
+#include <rpp_plugin_types/rpp_interfaces/CostmapReader_Capability.hpp>
 #include <rpp_control/auxiliary_state.hpp>
 #include <rpp_control/control_plugin_contract.hpp>
 #include <rpp_control/numeric_output_pool.hpp>
+#include <rpp_control/planar_costmap_collision.hpp>
 #include <rpp_control/regulated_pure_pursuit.hpp>
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -53,7 +57,12 @@ public:
     ParameterDescription::create<double>("rotate_to_heading_min_angle", 0.7853981633974483, false),
     ParameterDescription::create<double>("rotate_to_heading_angular_vel", 1.0, false),
     ParameterDescription::create<double>("goal_position_distance", 0.05, false),
-    ParameterDescription::create<double>("heading_deadband", 0.05, false)
+    ParameterDescription::create<double>("heading_deadband", 0.05, false),
+    // A positive footprint radius in metres enables the planar costmap.
+    ParameterDescription::create<double>("collision_footprint_radius", 0.0),
+    ParameterDescription::create<double>("collision_check_horizon_sec", 2.0),
+    ParameterDescription::create<double>("costmap_max_age_sec", 1.5),
+    ParameterDescription::create<std::string>("costmap_frame_id", "")
   )
 
   rpp::CallbackResult on_configure(const rpp::ComponentContext & context) override
@@ -65,11 +74,21 @@ public:
     const auto frame = context.get_parameter<std::string>("frame_id");
     const auto child = context.get_parameter<std::string>("child_frame_id");
     const auto capacity = context.get_parameter<std::int64_t>("path_capacity");
+    const auto radius = context.get_parameter<double>("collision_footprint_radius");
+    const auto horizon = context.get_parameter<double>("collision_check_horizon_sec");
+    const auto map_age = context.get_parameter<double>("costmap_max_age_sec");
+    auto map_frame = context.get_parameter<std::string>("costmap_frame_id");
     if (resource.empty() || frame.empty() || child.empty() || capacity < 2 ||
       capacity > static_cast<std::int64_t>(rpp_control::PlanarPathLayout::max_capacity))
     {
       return rpp::CallbackResult::failure(
         "Provide nonempty resource/frames and path_capacity in [2,512]");
+    }
+    if (!std::isfinite(radius) || radius < 0.0 || !std::isfinite(horizon) || horizon <= 0.0 ||
+      !std::isfinite(map_age) || map_age <= 0.0)
+    {
+      return rpp::CallbackResult::failure(
+        "Collision radius must be nonnegative and collision horizon and map age must be positive");
     }
     const auto read = [&](const char * name, auto & value) {
         value = context.get_parameter<std::remove_reference_t<decltype(value)>>(name);
@@ -100,6 +119,11 @@ public:
     references_ = std::move(references);
     commands_ = std::move(commands);
     pursuit_ = rpp_control::RegulatedPurePursuit(parameters);
+    collision_radius_ = radius;
+    collision_horizon_ = horizon;
+    costmap_max_age_ = map_age;
+    costmap_frame_ = map_frame.empty() ? frame : std::move(map_frame);
+    costmap_.reset();
     reset();
     configured_ = true;
     return {};
@@ -124,7 +148,24 @@ public:
   ControlLawDesc::Const getDesc() override
   {
     if (!configured_) {throw std::logic_error("Configure pure pursuit first");}
-    return rpp_control::control_description(state_, references_, commands_);
+    return rpp_control::control_description(state_, references_, commands_,
+      collision_radius_ > 0.0 ? rpp_interfaces::contract::COSTMAP_PLANAR :
+      rpp_interfaces::contract::COSTMAP_NONE);
+  }
+
+  std::uint8_t bindCostmap(std::shared_ptr<rpp_interfaces::CostmapReader> reader) override
+  {
+    using namespace rpp_interfaces::contract;
+    if (!configured_ || active_) {return CODE_NOT_READY;}
+    if (collision_radius_ == 0.0) {return CODE_UNSUPPORTED;}
+    if (!reader || dynamic_cast<rpp::ClientAdapter *>(reader.get()) ||
+      dynamic_cast<rpp_interfaces::hidden::CostmapReader_CapabilityProxy *>(reader.get()) ||
+      reader->getDesc().features() != COSTMAP_PLANAR)
+    {
+      return CODE_INVALID_INPUT;
+    }
+    costmap_ = std::move(reader);
+    return CODE_OK;
   }
 
   Result compute(
@@ -166,6 +207,14 @@ public:
       if (!std::isfinite(result.linear) || !std::isfinite(result.angular)) {
         return failure(rpp_interfaces::contract::CODE_INVALID_INPUT);
       }
+      if (collision_radius_ > 0.0) {
+        const auto status = check_collision(state, result, time_ns);
+        if (status == rpp_interfaces::contract::CODE_INFEASIBLE) {
+          result = {0.0, 0.0, rpp_interfaces::contract::CODE_LIMITED};
+        } else if (status != rpp_interfaces::contract::CODE_OK) {
+          return failure(status);
+        }
+      }
     }
     // Missing references and disabled coupled axes stop immediately, with no ramp tail.
     auto & values = outputs_.values(buffer);
@@ -183,6 +232,10 @@ public:
   rpp::CallbackResult on_activate(const std::optional<HandoverState::Const> &) override
   {
     if (!configured_) {return rpp::CallbackResult::failure("Configure pure pursuit first");}
+    if (collision_radius_ > 0.0 && !costmap_) {
+      return rpp::CallbackResult::failure(
+        "Bind a native 2D costmap before activating pure pursuit");
+    }
     reset();
     active_ = true;
     return {};
@@ -191,6 +244,7 @@ public:
   rpp::CallbackResult on_cleanup() override
   {
     active_ = configured_ = false;
+    costmap_.reset();
     reset();
     outputs_.clear();
     state_ = {};
@@ -201,8 +255,41 @@ public:
   void reset() override {has_time_ = false;}
 
 private:
+  std::uint8_t check_collision(
+    const rpp::ListConst<double> & state,
+    const rpp_control::RegulatedPurePursuit::Command & command, std::uint64_t time_ns) const
+  {
+    using namespace rpp_interfaces::contract;
+    if (!costmap_) {return CODE_NOT_READY;}
+    auto [snapshot, status] = costmap_->getMap();
+    if (status != CODE_OK) {return status;}
+    if (snapshot.features() != COSTMAP_PLANAR) {return CODE_INVALID_INPUT;}
+
+    // Keep the owning snapshot alive while borrowing the wrapper and its cells.
+    const auto grid = snapshot.planar();
+    if (grid.frameIdView() != costmap_frame_) {
+      return CODE_INVALID_INPUT;
+    }
+    const auto stamp = grid.timeNs();
+    if ((grid.currentKnown() && !grid.current()) || stamp > time_ns ||
+      static_cast<double>(time_ns - stamp) * 1e-9 > costmap_max_age_)
+    {
+      return CODE_STALE_INPUT;
+    }
+    const rpp_control::PlanarCostmapMotion measured = {
+      state[0], state[1], state[2], state[3], state[4], state[5]};
+    const auto measured_status = rpp_control::check_costmap_motion(
+      grid, measured, collision_radius_, collision_horizon_);
+    if (measured_status != CODE_OK) {return measured_status;}
+    const rpp_control::PlanarCostmapMotion requested = {
+      measured.x, measured.y, measured.yaw, command.linear, 0.0, command.angular};
+    return rpp_control::check_costmap_motion(grid, requested, collision_radius_,
+      collision_horizon_);
+  }
+
+  template<class Read>
   static rpp_control::PurePursuitParameters read_parameters(
-    rpp_control::PurePursuitParameters parameters, const auto & read)
+    rpp_control::PurePursuitParameters parameters, const Read & read)
   {
     read("desired_linear_vel", parameters.desired_linear_vel);
     read("lookahead_dist", parameters.lookahead_dist);
@@ -237,6 +324,9 @@ private:
   rpp_control::RegulatedPurePursuit pursuit_;
   rpp_interfaces::FieldLayout state_, references_, commands_;
   rpp_control::NumericOutputPool outputs_;
+  std::shared_ptr<rpp_interfaces::CostmapReader> costmap_;
+  std::string costmap_frame_;
+  double collision_radius_ = 0.0, collision_horizon_ = 2.0, costmap_max_age_ = 1.5;
   std::uint64_t last_time_ns_ = 0;
   bool configured_ = false, active_ = false, has_time_ = false;
 };

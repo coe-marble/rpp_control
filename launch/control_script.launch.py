@@ -27,6 +27,10 @@ def generate_launch_description() -> LaunchDescription:
             description='ROS namespace for the node and shared rpp_layout topic.',
         ),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument(
+            'autostart', default_value='false',
+            description='Enable control execution when startup routes are ready.',
+        ),
         DeclareLaunchArgument('control_frequency_hz', default_value='50.0'),
         DeclareLaunchArgument(
             'benchmark_enabled', default_value='false',
@@ -63,6 +67,7 @@ def generate_launch_description() -> LaunchDescription:
                 'use_sim_time': ParameterValue(
                     LaunchConfiguration('use_sim_time'), value_type=bool
                 ),
+                'autostart': ParameterValue(LaunchConfiguration('autostart'), value_type=bool),
                 'control_frequency_hz': ParameterValue(
                     LaunchConfiguration('control_frequency_hz'), value_type=float
                 ),

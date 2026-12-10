@@ -6,6 +6,7 @@
 #include <rpp_interfaces/control_law_layout.hpp>
 #include <rpp_schema/rpp_interfaces/ControlLawDesc.hpp>
 #include <rpp_schema/rpp_interfaces/StateWithDescription.hpp>
+#include <capnp_gen/rpp_interfaces/map/costmap.capnp.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,13 @@
 
 namespace rpp_control
 {
+inline bool valid_costmap_feature(std::uint8_t feature)
+{
+  return feature == rpp_interfaces::contract::COSTMAP_NONE ||
+         feature == rpp_interfaces::contract::COSTMAP_PLANAR ||
+         feature == rpp_interfaces::contract::COSTMAP_SPATIAL;
+}
+
 inline void write_control_description(
   rpp_schema::rpp_interfaces::ControlLawDesc & desc,
   const rpp_schema::rpp_interfaces::ControlLawDesc_Native & source)
@@ -28,6 +36,7 @@ inline void write_control_description(
   prepared.reference().write(reference);
   prepared.control().write(control);
   desc.horizonLength() = source.horizonLength;
+  desc.features().costmap() = source.features.costmap;
   auto offsets = desc.horizonOffsetsNs();
   offsets.resize(source.horizonOffsetsNs.size());
   for (std::size_t index = 0; index < source.horizonOffsetsNs.size(); ++index) {
@@ -38,13 +47,15 @@ inline void write_control_description(
 inline rpp_schema::rpp_interfaces::ControlLawDesc::Const control_description(
   const rpp_interfaces::FieldLayout & state_layout,
   const rpp_interfaces::FieldLayout & reference_layout,
-  const rpp_interfaces::FieldLayout & control_layout)
+  const rpp_interfaces::FieldLayout & control_layout,
+  std::uint8_t costmap = rpp_interfaces::contract::COSTMAP_NONE)
 {
   rpp_schema::rpp_interfaces::ControlLawDesc_Native definition;
   definition.state.fields = state_layout.fields();
   definition.reference.fields = reference_layout.fields();
   definition.control.fields = control_layout.fields();
   definition.horizonLength = 0;
+  definition.features.costmap = costmap;
   rpp_schema::rpp_interfaces::ControlLawDesc desc;
   write_control_description(desc, definition);
   return rpp_schema::rpp_interfaces::ControlLawDesc::Const(std::move(desc));

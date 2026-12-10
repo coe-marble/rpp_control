@@ -144,7 +144,7 @@ private:
 
   std::optional<Inputs> read_tick_inputs(bool clock_moved_backwards);
 
-  void start_control(const NavigationFactory & make_navigation);
+  void start_control(const NavigationFactory & make_navigation, bool autostart);
 
   Runtime build_runtime();
 

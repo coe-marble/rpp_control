@@ -6,6 +6,15 @@ namespace rpp_control
 template<bool Concurrent>
 void BasicControlScript<Concurrent>::activate()
 {
+  for (const auto & controller : runtime_.get_subcomponent_statuses(controller_slot_)) {
+    if (controller.state != rpp::LifecycleState::INACTIVE ||
+      binding_rejected(controller_slot_, controller.name))
+    {
+      continue;
+    }
+    const auto result = bind_controller_costmap(controller.name);
+    if (!result.success) {reject_binding(controller_slot_, controller.name, result.message);}
+  }
   if (!report_binding_error_) {
     context_.activate_subcomponents().require_success("Control script activation");
   } else {

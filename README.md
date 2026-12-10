@@ -9,7 +9,9 @@
 a dedicated worker. The ROS executor receives measurements and goals, handles
 component lifecycle operations, and publishes command and status snapshots.
 At startup, the script configures and activates its loaded components. Execution
-starts disabled and is controlled through `~/enable`.
+starts disabled by default. Set `autostart:=true` to enable execution when the
+startup routes are ready. The `autostart` parameter is read-only at runtime.
+Use `~/enable` to change the execution state after startup.
 
 ```sh
 ros2 launch rpp_control control_script.launch.py
@@ -419,8 +421,8 @@ ros2 launch rpp_control control_script.launch.py \
   navigation_generator:=path_reference navigation_goal_monitor:=goal_monitor
 ```
 
-Execution starts disabled. Supply state and enable it through `~/enable` before
-using `follow_path`. The reference interface is named `path_reference`.
+Supply state and enable execution before using `follow_path`. The reference
+interface is named `path_reference`.
 Tune the shared twist PID and allocator for the vehicle; the bundled twist PID
 gains default to zero. This configuration exposes pose/path goals. Direct twist or wrench
 overrides require a configuration that also declares those generator targets.

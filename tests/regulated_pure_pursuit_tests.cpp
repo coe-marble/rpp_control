@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <rpp_control/planar_costmap_collision.hpp>
 #include <rpp_control/regulated_pure_pursuit.hpp>
 
 namespace
@@ -58,6 +59,51 @@ protected:
   std::array<double, 6> state{};
 };
 }  // namespace
+
+TEST(PlanarCostmapCollision, ChecksAnImmutableGridAgainstTheSweptFootprint)
+{
+  using namespace rpp_interfaces::contract;
+  using Grid = rpp_schema::rpp_interfaces::Costmap2D;
+  const auto grid_with_cost = [](std::uint8_t cost) {
+      Grid grid;
+      grid.width() = 10;
+      grid.height() = 10;
+      grid.resolutionM() = 1.0;
+      auto cells = grid.cells();
+      cells.resize(100);
+      cells[4 * 10 + 5] = cost;
+      return Grid::Const(std::move(grid));
+    };
+  const rpp_control::PlanarCostmapMotion moving{2.0, 3.75, 0.0, 2.0, 0.0, 0.0};
+  EXPECT_EQ(rpp_control::check_costmap_motion(grid_with_cost(0), moving, 0.5, 2.0), CODE_OK);
+  EXPECT_EQ(rpp_control::check_costmap_motion(grid_with_cost(253), moving, 0.5, 2.0), CODE_OK);
+  EXPECT_EQ(rpp_control::check_costmap_motion(grid_with_cost(254), moving, 0.5, 2.0),
+    CODE_INFEASIBLE);
+  EXPECT_EQ(rpp_control::check_costmap_motion(grid_with_cost(255), moving, 0.5, 2.0),
+    CODE_INFEASIBLE);
+  EXPECT_EQ(rpp_control::check_costmap_motion(grid_with_cost(0), moving, 0.5, 4.0),
+    CODE_INFEASIBLE);
+}
+
+TEST(PlanarCostmapCollision, ProjectsAnArcAndLateralMotion)
+{
+  using namespace rpp_interfaces::contract;
+  rpp_schema::rpp_interfaces::Costmap2D grid;
+  grid.width() = 10;
+  grid.height() = 10;
+  grid.resolutionM() = 1.0;
+  auto cells = grid.cells();
+  cells.resize(100);
+  cells[3 * 10 + 3] = 254;
+  const rpp_schema::rpp_interfaces::Costmap2D::Const snapshot(std::move(grid));
+
+  const rpp_control::PlanarCostmapMotion straight{2.0, 2.0, 0.0, 2.0, 0.0, 0.0};
+  const rpp_control::PlanarCostmapMotion turning{2.0, 2.0, 0.0, 2.0, 0.0, 1.57079632679};
+  const rpp_control::PlanarCostmapMotion drifting{2.0, 2.0, 0.0, 1.5, 1.5, 0.0};
+  EXPECT_EQ(rpp_control::check_costmap_motion(snapshot, straight, 0.2, 1.0), CODE_OK);
+  EXPECT_EQ(rpp_control::check_costmap_motion(snapshot, turning, 0.2, 1.0), CODE_INFEASIBLE);
+  EXPECT_EQ(rpp_control::check_costmap_motion(snapshot, drifting, 0.2, 1.0), CODE_INFEASIBLE);
+}
 
 TEST_F(PurePursuitTest, InterpolatedLookaheadDoesNotDependOnWaypointDensity)
 {

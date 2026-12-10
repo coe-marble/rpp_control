@@ -26,8 +26,10 @@ public:
   using Endpoint = std::pair<std::string, std::string>;  // Relative component ID and port.
   using Visitor = std::function<void(const Endpoint &, const Endpoint &,
       const std::vector<std::size_t> &)>;
+  using CostmapVisitor = std::function<void(const std::string &, const std::string &)>;
   virtual ~CascadeRouteInspection() = default;
   virtual void visit_cascade_routes(const Visitor & visitor) const = 0;
+  virtual void visit_costmap_consumers(const CostmapVisitor & visitor) const = 0;
 };
 
 template<std::size_t ControllerCount>
@@ -37,6 +39,7 @@ class CascadeControlLaw : public rpp_interfaces::ControlLaw, public CascadeRoute
 
   struct Stage : detail::ControlLawBinding
   {
+    std::uint8_t costmap_feature = rpp_interfaces::contract::COSTMAP_NONE;
     std::vector<std::size_t> external_route, selection_route;
     rpp::List<bool> reference_valid;
     bool applied_command_valid = false;
@@ -56,6 +59,7 @@ public:
     rpp_interfaces::FieldLayout state;
     rpp_interfaces::ReferenceHorizon outer_horizon;
     std::unordered_map<std::string, std::string> command_producers;
+    auto costmap_feature = rpp_interfaces::contract::COSTMAP_NONE;
     // ctl0 is innermost; execute from the highest required index towards ctl0.
     for (std::size_t i = 0; i < ControllerCount; ++i) {
       const auto slot_index = ControllerCount - 1 - i;
@@ -72,6 +76,19 @@ public:
       auto & stage = prepared[i];
       stage.name = label;
       stage.instance_id = child.get_instance_id();
+      stage.costmap_feature = desc.features.costmap;
+      if (!valid_costmap_feature(stage.costmap_feature)) {
+        return rpp::CallbackResult::failure(label + " declares an unknown costmap feature");
+      }
+      if (stage.costmap_feature != rpp_interfaces::contract::COSTMAP_NONE) {
+        if (costmap_feature != rpp_interfaces::contract::COSTMAP_NONE &&
+          costmap_feature != stage.costmap_feature)
+        {
+          return rpp::CallbackResult::failure(
+              "Cascade stages require different costmap dimensions");
+        }
+        costmap_feature = stage.costmap_feature;
+      }
       stage.set_layouts(std::move(desc));
       if (stage.commands.size() == 0) {
         return rpp::CallbackResult::failure(label + " must declare command outputs");
@@ -168,6 +185,8 @@ public:
     state_size_ = state_.size();
     reference_size_ = horizon_.value_count();
     command_size_ = commands_.size();
+    costmap_feature_ = costmap_feature;
+    costmap_bound_ = false;
     context_ = &context;
     last_auxiliary_time_ = 0;
     return {};
@@ -208,6 +227,7 @@ public:
     definition.state.fields = state_.fields();
     definition.reference.fields = references_.fields();
     definition.control.fields = commands_.fields();
+    definition.features.costmap = costmap_feature_;
     definition.horizonLength = horizon_.horizon_length();
     if (definition.horizonLength != 0) {
       definition.horizonOffsetsNs.resize(reference_size_);
@@ -221,6 +241,47 @@ public:
     ControlLawDesc description;
     write_control_description(description, definition);
     return ControlLawDesc::Const(std::move(description));
+  }
+
+  void visit_costmap_consumers(const CostmapVisitor & visitor) const final
+  {
+    if (!context_ || !costmap_bound_) {return;}
+    for (std::size_t index = 0; index < ControllerCount; ++index) {
+      const auto & stage = stages_[index];
+      if (stage.costmap_feature == rpp_interfaces::contract::COSTMAP_NONE) {continue;}
+      const auto & child = subcontext(index);
+      const auto state = child.get_state();
+      if (child.get_instance_id() == stage.instance_id &&
+        (state == rpp::LifecycleState::INACTIVE || state == rpp::LifecycleState::ACTIVE))
+      {
+        visitor(stage.name, child.get_name());
+      }
+    }
+  }
+
+  std::uint8_t bindCostmap(std::shared_ptr<rpp_interfaces::CostmapReader> reader) final
+  {
+    using namespace rpp_interfaces::contract;
+    if (!context_ || active_) {return CODE_NOT_READY;}
+    if (costmap_feature_ == COSTMAP_NONE) {return CODE_UNSUPPORTED;}
+    if (!reader || reader->getDesc().features() != costmap_feature_) {
+      return CODE_INVALID_INPUT;
+    }
+    // Validate the configured instances before changing any child binding.
+    for (std::size_t i = 0; i < ControllerCount; ++i) {
+      if (subcontext(i).get_instance_id() != stages_[i].instance_id) {return CODE_NOT_READY;}
+    }
+    for (std::size_t i = 0; i < ControllerCount; ++i) {
+      if (stages_[i].costmap_feature == COSTMAP_NONE) {continue;}
+      auto child = subcontext(i).template get_instance<rpp_interfaces::ControlLaw>();
+      const auto status = child->bindCostmap(reader);
+      if (status != CODE_OK) {
+        costmap_bound_ = false;
+        return status;
+      }
+    }
+    costmap_bound_ = true;
+    return CODE_OK;
   }
 
   Result compute(
@@ -358,6 +419,9 @@ public:
   rpp::CallbackResult on_activate(const std::optional<HandoverState::Const> & state) final
   {
     if (!context_) {return rpp::CallbackResult::failure("Configure the cascade first");}
+    if (costmap_feature_ != rpp_interfaces::contract::COSTMAP_NONE && !costmap_bound_) {
+      return rpp::CallbackResult::failure("Bind the cascade costmap before activation");
+    }
     for (std::size_t i = 0; i < ControllerCount; ++i) {
       if (subcontext(i).get_instance_id() != stages_[i].instance_id) {
         return rpp::CallbackResult::failure("Reconfigure after replacing " + stages_[i].name);
@@ -429,6 +493,8 @@ public:
   {
     active_ = false;
     context_ = nullptr;
+    costmap_feature_ = rpp_interfaces::contract::COSTMAP_NONE;
+    costmap_bound_ = false;
     state_size_ = reference_size_ = command_size_ = 0;
     stages_ = std::array<Stage, ControllerCount>{};
     horizon_ = rpp_interfaces::ReferenceHorizon{};
@@ -447,6 +513,8 @@ private:
   rpp_interfaces::ReferenceHorizon horizon_;
   NumericOutputPool empty_;
   bool active_ = false;
+  std::uint8_t costmap_feature_ = rpp_interfaces::contract::COSTMAP_NONE;
+  bool costmap_bound_ = false;
   std::uint64_t last_auxiliary_time_ = 0;
 
   const rpp::SubcomponentContext & subcontext(std::size_t index) const

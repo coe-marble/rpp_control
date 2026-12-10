@@ -27,10 +27,13 @@ ament_export_dependencies(rpp_cpp rpp_interfaces)
 option(RPP_CONTROL_BUILD_ROS2 "Build the ROS 2 control nodes" ON)
 if(RPP_CONTROL_BUILD_ROS2)
   find_package(Threads REQUIRED)
+  find_package(bondcpp REQUIRED)
   find_package(rpp_ros2 REQUIRED)
   find_package(rclcpp REQUIRED)
   find_package(rclcpp_action REQUIRED)
+  find_package(nav2_costmap_2d REQUIRED)
   find_package(nav2_msgs REQUIRED)
+  find_package(nav2_ros_common REQUIRED)
   find_package(rcl_interfaces REQUIRED)
   find_package(builtin_interfaces REQUIRED)
   find_package(geometry_msgs REQUIRED)
@@ -46,6 +49,8 @@ if(RPP_CONTROL_BUILD_ROS2)
   target_compile_features(control_script_node PRIVATE cxx_std_20)
   target_link_libraries(control_script_node PRIVATE Threads::Threads rpp_control rpp_ros2::rpp_ros2
     rclcpp::rclcpp rclcpp_action::rclcpp_action ${nav2_msgs_TARGETS}
+    bondcpp::bondcpp
+    nav2_costmap_2d::nav2_costmap_2d_core nav2_ros_common::nav2_ros_common
     ${rcl_interfaces_TARGETS} ${std_msgs_TARGETS} ${std_srvs_TARGETS} ${geometry_msgs_TARGETS}
     ${nav_msgs_TARGETS} ${rpp_ros_interfaces_TARGETS})
   install(TARGETS control_script_node DESTINATION lib/${PROJECT_NAME})

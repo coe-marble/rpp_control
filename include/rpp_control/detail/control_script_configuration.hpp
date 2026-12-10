@@ -23,6 +23,7 @@ void BasicControlScript<Concurrent>::configure(
 {
   report_binding_error_ = std::move(report_binding_error);
   report_warning_ = std::move(report_warning);
+  prune_costmap_bindings();
 
   // Plugins must finish configuration before their descriptions can be routed.
   for (const auto & slot : context_.list_subcomponents()) {
@@ -96,6 +97,7 @@ template<bool Concurrent>
 void BasicControlScript<Concurrent>::rebuild_active_routes(
   const std::vector<double> & safe_actuator_values)
 {
+  prune_costmap_bindings();
   prepare_execution(active_components(), safe_actuator_values);
 }
 
@@ -159,6 +161,94 @@ rpp::CallbackResult BasicControlScript<Concurrent>::bind_reference_before_activa
   } catch (const std::exception & error) {
     return rpp::CallbackResult::failure(error.what());
   }
+}
+
+template<bool Concurrent>
+auto BasicControlScript<Concurrent>::bind_controller_costmap(const std::string & name)
+-> rpp::CallbackResult
+{
+  using namespace rpp_interfaces::contract;
+  const auto consumer_key = std::make_pair(controller_slot_, name);
+  costmap_bindings_.erase(consumer_key);
+  try {
+    const auto & context = context_.get_subcomponent_context(controller_slot_, name);
+    const auto controller = context.template get_instance<rpp_interfaces::ControlLaw>();
+    const auto feature = controller->getDesc().features().costmap();
+    if (feature == COSTMAP_NONE) {return {};}
+    if (!valid_costmap_feature(feature)) {
+      return rpp::CallbackResult::failure(name + " declares an unknown costmap feature");
+    }
+    const auto slots = context_.list_subcomponents();
+    if (std::find(slots.begin(), slots.end(), costmap_slot_) == slots.end()) {
+      return rpp::CallbackResult::failure("Controller '" + name + "' requires a costmap provider");
+    }
+    const auto providers = runtime_.get_subcomponent_statuses(costmap_slot_);
+    const rpp::ComponentStatus * selected = nullptr;
+    for (const auto & provider : providers) {
+      if (provider.state != rpp::LifecycleState::INACTIVE &&
+        provider.state != rpp::LifecycleState::ACTIVE)
+      {
+        continue;
+      }
+      if (selected) {return rpp::CallbackResult::failure("Configure only one costmap provider");}
+      selected = &provider;
+    }
+    if (!selected) {
+      return rpp::CallbackResult::failure("Controller '" + name +
+          "' requires a configured costmap");
+    }
+    auto reader = component_instance<rpp_interfaces::CostmapReader>(costmap_slot_, selected->name);
+    const auto status = controller->bindCostmap(std::move(reader));
+    if (status != CODE_OK) {
+      return rpp::CallbackResult::failure(
+        "Controller '" + name + "' rejected its costmap (status " + std::to_string(status) + ")");
+    }
+    costmap_bindings_.emplace(
+      consumer_key, CostmapBinding{
+        {costmap_slot_, selected->name, selected->instance_id},
+        {controller_slot_, name, context.get_instance_id()}});
+    return {};
+  } catch (const std::exception & error) {
+    return rpp::CallbackResult::failure(error.what());
+  }
+}
+
+template<bool Concurrent>
+void BasicControlScript<Concurrent>::prune_costmap_bindings()
+{
+  if (costmap_bindings_.empty()) {return;}
+  const auto configured = [this](const CostmapEndpoint & endpoint) {
+      const auto statuses = runtime_.get_subcomponent_statuses(endpoint.slot);
+      return std::any_of(statuses.begin(), statuses.end(),
+               [&](const auto & status) {
+                 return status.name == endpoint.name &&
+                        status.instance_id == endpoint.instance_id &&
+                        (status.state == rpp::LifecycleState::INACTIVE ||
+                        status.state == rpp::LifecycleState::ACTIVE);
+        });
+    };
+  for (auto entry = costmap_bindings_.begin(); entry != costmap_bindings_.end(); ) {
+    const auto & binding = entry->second;
+    if (configured(binding.provider) && configured(binding.consumer)) {
+      ++entry;
+    } else {
+      entry = costmap_bindings_.erase(entry);
+    }
+  }
+}
+
+template<bool Concurrent>
+bool BasicControlScript<Concurrent>::active_controller_uses_costmap()
+{
+  for (const auto & status : runtime_.get_subcomponent_statuses(controller_slot_)) {
+    if (status.state != rpp::LifecycleState::ACTIVE) {continue;}
+    const auto controller = component_instance<rpp_interfaces::ControlLaw>(
+      controller_slot_, status.name);
+    if (controller->getDesc().features().costmap() != rpp_interfaces::contract::COSTMAP_NONE) {
+      return true;
+    }
+  }
+  return false;
 }
 
 template<bool Concurrent>

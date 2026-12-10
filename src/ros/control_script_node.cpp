@@ -1,3 +1,6 @@
+#include <bondcpp/bond.hpp>
+#include <nav2_costmap_2d/costmap_2d_ros.hpp>
+#include <nav2_ros_common/node_thread.hpp>
 #include <rpp_control/ros/control_script_node.hpp>
 #include <rpp_ros_interfaces/msg/numeric_field.hpp>
 
@@ -13,6 +16,54 @@ namespace
 constexpr char metrics_name[] = "runtime_metrics";
 constexpr std::array<const char *, 3> memory_fields{
   "process_memory_available", "process_rss_mib", "process_peak_rss_mib"};
+
+class ManagedLocalCostmap final : public nav2_costmap_2d::Costmap2DROS
+{
+public:
+  ManagedLocalCostmap(const std::string & parent_namespace, bool use_sim_time)
+  : Costmap2DROS("local_costmap", parent_namespace, use_sim_time),
+    bond_topic_(parent_namespace == "/" ? "/bond" : parent_namespace + "/bond")
+  {
+    set_parameter(rclcpp::Parameter(bond::msg::Constants::DISABLE_HEARTBEAT_TIMEOUT_PARAM, false));
+  }
+
+  nav2::CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override
+  {
+    const auto result = Costmap2DROS::on_activate(state);
+    if (result != nav2::CallbackReturn::SUCCESS || bond_heartbeat_period <= 0.0) {
+      return result;
+    }
+
+    // Nav2 uses the manager-relative node path as the bond ID and publishes in
+    // the manager's namespace, one level above the costmap node's namespace.
+    bond_ = std::make_shared<bond::Bond>(bond_topic_, "local_costmap/local_costmap",
+        shared_from_this());
+    bond_->setHeartbeatPeriod(bond_heartbeat_period);
+    bond_->setHeartbeatTimeout(4.0);
+    bond_->start();
+    bond_watchdog_ = create_wall_timer(std::chrono::milliseconds(100), [this] {
+        if (!bond_ || !bond_->isBroken()) {return;}
+        // The controller can outlive navigation. Return to unconfigured so a
+        // new lifecycle manager can bring the costmap up again.
+        RCLCPP_WARN(get_logger(), "Navigation lifecycle bond broke. Resetting the local costmap.");
+        if (deactivate().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE) {
+          cleanup();
+        }
+      });
+    return result;
+  }
+
+  nav2::CallbackReturn on_deactivate(const rclcpp_lifecycle::State & state) override
+  {
+    bond_watchdog_.reset();
+    destroyBond();
+    return Costmap2DROS::on_deactivate(state);
+  }
+
+private:
+  const std::string bond_topic_;
+  rclcpp::TimerBase::SharedPtr bond_watchdog_;
+};
 
 std::array<double, memory_fields.size()> process_memory()
 {
@@ -60,6 +111,8 @@ ControlScriptNode::ControlScriptNode(
   make_handover_state_(std::move(make_handover_state))
 {
   timing::validate_control_periods(tick_interval_, max_control_dt_);
+  const bool autostart = helpers::declare_startup_parameter<bool>(
+    *this, "autostart", false, "Enable control execution when startup routes are ready.");
 
   state_subscription_ = create_subscription<Sample>(
     runtime_interface("state"), rclcpp::QoS(10).best_effort(),
@@ -121,7 +174,7 @@ ControlScriptNode::ControlScriptNode(
     *this, "expose_navigation_topics", false,
     "Expose masked navigation references and FollowPath; cmd_vel requires is_dev or enable_nav2_cmd_vel.");
   publish_timer_ = create_wall_timer(tick_interval_, [this] {publish_latest_output();});
-  start_control(expose_navigation_interface ? make_navigation : NavigationFactory{});
+  start_control(expose_navigation_interface ? make_navigation : NavigationFactory{}, autostart);
 }
 
 ControlScriptNode::~ControlScriptNode()
@@ -344,8 +397,9 @@ std::optional<ControlScriptNode::Inputs> ControlScriptNode::read_tick_inputs(
   return inputs_;
 }
 
-void ControlScriptNode::start_control(const NavigationFactory & make_navigation)
+void ControlScriptNode::start_control(const NavigationFactory & make_navigation, bool autostart)
 {
+  bool enabled_on_startup = false;
   try {
     runtime_.emplace(build_runtime());
     script_.emplace(*runtime_);
@@ -355,6 +409,9 @@ void ControlScriptNode::start_control(const NavigationFactory & make_navigation)
     // NavigationInterface constructor cannot leave a joinable thread behind.
     if (make_navigation) {navigation_interface_ = make_navigation(*this);}
 
+    // Set the initial enable state before the worker can read the mailbox.
+    enabled_on_startup = autostart && routes_ready_;
+    inputs_.enabled = enabled_on_startup;
     worker_ = std::thread([this] {run_worker();});
   } catch (const std::exception & error) {
     RCLCPP_ERROR(get_logger(), "Could not start control: %s", error.what());
@@ -367,10 +424,17 @@ void ControlScriptNode::start_control(const NavigationFactory & make_navigation)
   }
 
   RCLCPP_INFO(get_logger(),
-    "Control worker started at %.3f Hz, state timeout %.3f s. "
-    "Control is disabled; call %s with data=true to enable.",
-    timing::frequency_hz(tick_interval_), timing::seconds(state_timeout_),
-    enable_service_->get_service_name());
+    "Control worker started at %.3f Hz, state timeout %.3f s.",
+    timing::frequency_hz(tick_interval_), timing::seconds(state_timeout_));
+  if (enabled_on_startup) {
+    RCLCPP_INFO(get_logger(), "Control execution enabled by autostart.");
+  } else {
+    if (autostart) {
+      RCLCPP_WARN(get_logger(), "Autostart skipped because control routes are unavailable.");
+    }
+    RCLCPP_INFO(get_logger(), "Control is disabled. Call %s with data=true to enable.",
+      enable_service_->get_service_name());
+  }
 }
 
 std::string ControlScriptNode::runtime_interface(const std::string & name) const
@@ -643,6 +707,15 @@ void ControlScriptNode::begin_slot_operation(
   }
   const bool validate_activation = operation.kind == SlotOperation::Kind::Activate &&
     (operation.slot == "controller" || operation.slot == "signal_sink");
+  using Kind = SlotOperation::Kind;
+  if (operation.slot == "costmap" &&
+    (operation.kind == Kind::Deactivate || operation.kind == Kind::Cleanup ||
+    operation.kind == Kind::Unload || operation.kind == Kind::Reload ||
+    operation.kind == Kind::Switch) && script.active_controller_uses_costmap())
+  {
+    throw std::runtime_error(
+        "Deactivate costmap-dependent controllers before changing the provider");
+  }
   if (operation.kind == SlotOperation::Kind::Switch || validate_activation) {
     auto proposed = operation.switch_request;
     if (operation.kind == SlotOperation::Kind::Activate) {
@@ -655,13 +728,21 @@ void ControlScriptNode::begin_slot_operation(
       routes.require_success("Validate control routes");
     }
   }
+  if (operation.slot == "controller") {
+    if (operation.kind == Kind::Activate) {
+      script.bind_controller_costmap(operation.target).require_success("Bind controller costmap");
+    } else if (operation.kind == Kind::Switch) {
+      for (const auto & name : operation.switch_request.activate) {
+        script.bind_controller_costmap(name).require_success("Bind controller costmap");
+      }
+    }
+  }
   // Reference generators need the active controllers' prediction horizon
   // before activation. Other slots proceed directly to the lifecycle operation.
   if (operation.slot != "reference") {
     return;
   }
 
-  using Kind = SlotOperation::Kind;
   if (operation.kind != Kind::Activate && operation.kind != Kind::Switch) {
     return;
   }
@@ -758,7 +839,12 @@ void ControlScriptNode::accept_routes(
   const auto & context = runtime.get_context();
   rpp_ros2::add_script_components(layout->description, context,
     [&](const auto & component, const auto & entry) {
-      helpers::add_child_controller_ports(graph, component, entry);
+      try {
+        helpers::add_component_ports(graph, component, entry);
+      } catch (const std::exception & error) {
+        RCLCPP_WARN(
+          get_logger(), "Could not describe ports for %s: %s", entry.id.c_str(), error.what());
+      }
     });
   layout->measured_fields = script.state_layout();
   layout->state_routes =
@@ -1045,8 +1131,19 @@ void ControlScriptNode::process_runtime_requests()
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> local_costmap;
+  std::unique_ptr<nav2::NodeThread> costmap_executor;
   try {
-    rclcpp::spin(std::make_shared<rpp_control::ControlScriptNode>());
+    auto control = std::make_shared<rpp_control::ControlScriptNode>();
+    const bool host_local_costmap = rpp_control::node_helpers::declare_startup_parameter<bool>(
+      *control, "host_local_costmap", false, "Run the Nav2 local costmap in this process.");
+    if (host_local_costmap) {
+      // Activation waits for TF on the costmap executor while control can process callbacks.
+      local_costmap = std::make_shared<rpp_control::ManagedLocalCostmap>(
+        control->get_namespace(), control->get_parameter("use_sim_time").as_bool());
+      costmap_executor = std::make_unique<nav2::NodeThread>(local_costmap);
+    }
+    rclcpp::spin(control);
   } catch (const std::exception & error) {
     RCLCPP_ERROR(rclcpp::get_logger("control_script"), "%s", error.what());
     rclcpp::shutdown();

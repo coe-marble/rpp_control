@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -73,18 +74,37 @@ inline void add_controller_ports(
   }
 }
 
-inline void add_child_controller_ports(
+inline void add_costmap_port(
+  GraphWriter & graph, const std::string & owner, std::uint8_t direction,
+  std::uint8_t feature)
+{
+  const auto variant = feature == contract::COSTMAP_PLANAR ? "2D" :
+    feature == contract::COSTMAP_SPATIAL ? "3D" : "";
+  graph.capability_port(owner, "costmap", "Costmap", direction,
+      "rpp_interfaces::CostmapReader", variant).role = "costmap";
+}
+
+inline void add_component_ports(
   GraphWriter & graph, const rpp::SubcomponentContext & component,
   const rpp_ros_interfaces::msg::ScriptComponent & entry)
 {
-  // Root ports come from the script's accepted routes. Children have their own contracts.
   const auto state = component.get_state();
-  if (!entry.parent_id.empty() && component.get_plugin_type() == "rpp_interfaces::ControlLaw" &&
-    (state == rpp::LifecycleState::INACTIVE || state == rpp::LifecycleState::ACTIVE))
-  {
-    const auto controller = component.get_instance<rpp_interfaces::ControlLaw>();
-    add_controller_ports(graph, entry.id,
-      rpp_interfaces::ControlLawLayout(controller->getDesc().as_struct()));
+  if (state != rpp::LifecycleState::INACTIVE && state != rpp::LifecycleState::ACTIVE) {return;}
+  const auto & type = component.get_plugin_type();
+  if (type == "rpp_interfaces::CostmapReader") {
+    const auto reader = component.get_instance<rpp_interfaces::CostmapReader>();
+    add_costmap_port(graph, entry.id, NumericPort::DIRECTION_OUTPUT, reader->getDesc().features());
+  } else if (type == "rpp_interfaces::ControlLaw") {
+    const auto description = component.get_instance<rpp_interfaces::ControlLaw>()->getDesc();
+    // The script's accepted routes supply the root controllers' numeric ports.
+    if (!entry.parent_id.empty()) {
+      add_controller_ports(graph, entry.id,
+          rpp_interfaces::ControlLawLayout(description.as_struct()));
+    }
+    const auto feature = description.features().costmap();
+    if (feature != contract::COSTMAP_NONE) {
+      add_costmap_port(graph, entry.id, NumericPort::DIRECTION_INPUT, feature);
+    }
   }
 }
 
@@ -257,6 +277,21 @@ inline void add_script_graph_routes(
         }
       }
     });
+  std::set<std::string> costmap_connected;
+  const auto bind_costmap = [&](const std::string & provider, const std::string & consumer,
+    const std::string & scope = "") {
+      const auto from = GraphWriter::id(provider, "costmap");
+      const auto to = GraphWriter::id(consumer, "costmap");
+      if (graph.has_port(from) && graph.has_port(to)) {
+        graph.bind(from, to, scope);
+        costmap_connected.insert(consumer);
+      }
+    };
+  script.visit_costmap_bindings([&](const auto & provider, const auto & consumer) {
+      bind_costmap(rpp_ros2::layout_component_id(provider.slot, provider.name),
+        rpp_ros2::layout_component_id(consumer.slot, consumer.name));
+    });
+
   const auto inspect_tree = [&](auto && inspect, const rpp::SubcomponentContext & child,
     const std::string & owner) -> void
     {
@@ -277,6 +312,11 @@ inline void add_script_graph_routes(
                 graph.bind(port_id(from), port_id(to), owner, fields);
               }
             });
+          if (costmap_connected.count(owner)) {
+            cascade->visit_costmap_consumers([&](const auto & slot, const auto & name) {
+                bind_costmap(owner, rpp_ros2::layout_component_id(slot, name, owner), owner);
+              });
+          }
         }
       }
       for (const auto & [slot, component] : child.get_subcomponents()) {

@@ -25,7 +25,7 @@ TEST(ControlScriptGraph, PublishesCascadeChildrenAndTheirConfiguredFields)
   rpp_control::node_helpers::GraphWriter graph(layout);
   rpp_ros2::add_component_tree(layout, cascade, "controller",
     [&](const auto & component, const auto & entry) {
-      rpp_control::node_helpers::add_child_controller_ports(graph, component, entry);
+      rpp_control::node_helpers::add_component_ports(graph, component, entry);
     });
 
   ASSERT_EQ(layout.components.size(), 3u);
@@ -56,6 +56,41 @@ TEST(ControlScriptGraph, PublishesCascadeChildrenAndTheirConfiguredFields)
   for (const auto & required : input->layout.fields) {
     EXPECT_TRUE(std::any_of(output->layout.fields.begin(), output->layout.fields.end(),
       [&](const auto & field) {return field.name == required.name;})) << required.name;
+  }
+}
+
+TEST(ControlScriptGraph, DescribesCostmapCapabilitiesWithoutNumericFields)
+{
+  using namespace rpp_control::node_helpers;
+  ScriptGraph layout;
+  layout.components.resize(3);
+  layout.components[0].id = "costmap/local";
+  layout.components[1].id = "controller/cascade";
+  layout.components[2].id = "controller/cascade/ctl2/pursuit";
+  layout.components[2].parent_id = layout.components[1].id;
+
+  GraphWriter graph(layout);
+  add_costmap_port(graph, layout.components[0].id, NumericPort::DIRECTION_OUTPUT,
+    contract::COSTMAP_PLANAR);
+  add_costmap_port(graph, layout.components[1].id, NumericPort::DIRECTION_INPUT,
+    contract::COSTMAP_PLANAR);
+  add_costmap_port(graph, layout.components[2].id, NumericPort::DIRECTION_INPUT,
+    contract::COSTMAP_PLANAR);
+  graph.bind("costmap/local/costmap", "controller/cascade/costmap");
+  graph.bind("controller/cascade/costmap", "controller/cascade/ctl2/pursuit/costmap",
+    "controller/cascade");
+
+  ASSERT_EQ(layout.bindings.size(), 2u);
+  EXPECT_TRUE(layout.bindings[0].scope_component.empty());
+  EXPECT_EQ(layout.bindings[1].scope_component, "controller/cascade");
+  for (const auto & component : layout.components) {
+    ASSERT_EQ(component.ports.size(), 1u);
+    EXPECT_EQ(component.ports.front().interface_type, "rpp_interfaces::CostmapReader");
+    EXPECT_EQ(component.ports.front().interface_variant, "2D");
+    EXPECT_TRUE(component.ports.front().layout.fields.empty());
+  }
+  for (const auto & edge : layout.bindings) {
+    EXPECT_TRUE(edge.fields.empty());
   }
 }
 }  // namespace

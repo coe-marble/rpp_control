@@ -155,6 +155,7 @@ public:
     {"state_provider", "rpp_interfaces::StateProvider"},
     {"reference", "List[rpp_interfaces::ReferenceGenerator]"},
     {"controller", "List[rpp_interfaces::ControlLaw]"},
+    {"costmap", "List[rpp_interfaces::CostmapReader]"},
     {"allocator", "List[rpp_interfaces::ActuationMapper]"},
     {"signal_sink", "List[rpp_interfaces::SignalSink]"},
     {"mission_monitor", "List[rpp_interfaces::MissionMonitor]"}
@@ -175,6 +176,8 @@ public:
     const rpp::SwitchRequest & request, const std::vector<double> & safe_actuator_values) const;
 
   rpp::CallbackResult bind_reference_before_activation(const std::string & name);
+  rpp::CallbackResult bind_controller_costmap(const std::string & name);
+  bool active_controller_uses_costmap();
 
   void set_actuator_limit(std::size_t index, double lower, double upper);
 
@@ -280,6 +283,14 @@ public:
       signal_sinks_, signal_router_, state_signal_, command_signal_, actuator_signal_);
   }
 
+  template<class Visitor>
+  void visit_costmap_bindings(const Visitor & visitor) const
+  {
+    for (const auto & entry : costmap_bindings_) {
+      visitor(entry.second.provider, entry.second.consumer);
+    }
+  }
+
   rpp::List<double> & state();
 
   rpp::List<double> & references();
@@ -301,9 +312,24 @@ public:
 private:
   using ActuatorCommandsByInstance = std::unordered_map<std::string, std::vector<double>>;
 
+  struct CostmapEndpoint
+  {
+    std::string slot;
+    std::string name;
+    std::string instance_id;
+  };
+
+  struct CostmapBinding
+  {
+    CostmapEndpoint provider;
+    CostmapEndpoint consumer;
+  };
+
   // Configuration implementation.
   void prepare_execution(
     const ComponentStatuses & components, const std::vector<double> & safe_values);
+
+  void prune_costmap_bindings();
 
   void bind_reference_generators();
 
@@ -422,12 +448,14 @@ private:
   const std::string state_slot_ = "state_provider";
   const std::string reference_slot_ = "reference";
   const std::string controller_slot_ = "controller";
+  const std::string costmap_slot_ = "costmap";
   const std::string allocator_slot_ = "allocator";
   const std::string signal_sink_slot_ = "signal_sink";
   bool preview_only_ = false;
   std::function<void(const std::string &)> report_binding_error_;
   std::function<void(const std::string &)> report_warning_;
   std::set<std::pair<std::string, std::string>> rejected_bindings_;
+  std::map<std::pair<std::string, std::string>, CostmapBinding> costmap_bindings_;
   bool configured_ = false;
   bool goals_sampled_ = false;
   bool control_computed_ = false;
